@@ -218,7 +218,9 @@ final class GameModel: ObservableObject {
         // Coming back from the background lands on the pause card, not straight into play.
         if !active && !paused && (screen == .playing || screen == .cardPick) {
             paused = true
+            RunLog.shared.paused()
         }
+        if !active { RunLog.shared.appInactive() }
     }
 
     // MARK: Pause (back button)
@@ -227,6 +229,7 @@ final class GameModel: ObservableObject {
         guard !paused, screen == .playing || screen == .cardPick else { return }
         Haptics.shared.select()
         paused = true
+        RunLog.shared.paused()
     }
 
     /// Continue exactly where play stopped: no catch-up steps.
@@ -240,6 +243,7 @@ final class GameModel: ObservableObject {
     func pauseRestartRun() {
         Haptics.shared.select()
         paused = false
+        RunLog.shared.endRun(.restarted)
         startRun()
     }
 
@@ -253,6 +257,7 @@ final class GameModel: ObservableObject {
     func pauseSkipTutorial() {
         Haptics.shared.select()
         paused = false
+        RunLog.shared.endRun(.skippedTutorial)
         finishTutorial()
     }
 
@@ -297,10 +302,12 @@ final class GameModel: ObservableObject {
     func finishTutorial() {
         tutorialDone = true
         UserDefaults.standard.set(true, forKey: "tutorialDone")
+        RunLog.shared.endRun(.finishedTutorial)
         startRun()
     }
 
     func goToTitle() {
+        RunLog.shared.backToTitle()
         runToken += 1
         paused = false
         tutorialActive = false
@@ -317,6 +324,7 @@ final class GameModel: ObservableObject {
 
     func pick(_ card: Card) {
         guard screen == .cardPick else { return }
+        RunLog.shared.cardPicked(card.kind)
         SoundEngine.shared.cardPick()
         Haptics.shared.select()
         let wasTutorial = tutorialActive
@@ -372,6 +380,7 @@ final class GameModel: ObservableObject {
         case .roundCleared(offersCard: let offersCard):
             transitionPending = true
             lastSummary = core.history.last
+            RunLog.shared.roundEnded(core.history.last, tapBudget: core.tapBudget)
             SoundEngine.shared.roundClear()
             Haptics.shared.roundClear()
             if tutorialActive && core.round == 1 {
@@ -409,6 +418,7 @@ final class GameModel: ObservableObject {
         case .gameOver:
             transitionPending = true
             lastSummary = core.history.last
+            RunLog.shared.roundEnded(core.history.last, tapBudget: core.tapBudget)
             if tutorialActive {
                 showCoach("No problem - let's try that round again.",
                           focus: .centered, action: .tryAgain, ringLayer: 0) { [weak self] in
@@ -419,6 +429,7 @@ final class GameModel: ObservableObject {
             SoundEngine.shared.gameOver()
             Haptics.shared.gameOver()
             recordGameOver()
+            RunLog.shared.endRun(.gameOver)
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 700_000_000)
                 self.showGameOver(token: token)
@@ -638,6 +649,7 @@ final class GameModel: ObservableObject {
 
     private func retryRound() {
         core.restartRound()
+        RunLog.shared.roundRetried()
         scene.clearOrbs()
         transitionPending = false
         screen = .playing
@@ -650,6 +662,7 @@ final class GameModel: ObservableObject {
         let fh = GameModel.fieldHeight(for: viewSize)
         runToken += 1
         core = GameCore(seed: seed, fieldHeight: fh)
+        RunLog.shared.runStarted(seed: seed, fieldHeight: fh, tutorial: tutorialActive)
         paused = false
         transitionPending = false
         banner = nil
@@ -685,6 +698,7 @@ final class GameModel: ObservableObject {
             }
         }
         ownedPowers = powers
+        RunLog.shared.roundStarted(core.round)
         emphasizeNewLayer = core.round == 2 && (tutorialActive || isHintUnseen(.newOrbs))
         if tutorialActive {
             if core.round == 2 {
@@ -716,6 +730,7 @@ final class GameModel: ObservableObject {
         if offersCard {
             let offer = core.cardOffer()
             if !offer.isEmpty {
+                RunLog.shared.cardsOffered(after: core.round, kinds: offer.map { $0.kind })
                 cardOffer = offer
                 if tutorialActive {
                     cardCoachText = "Pick a power-up. It lasts the whole run. They are upgrades, not game modes - each changes something different."
@@ -745,6 +760,7 @@ final class GameModel: ObservableObject {
         guard token == runToken, screen == .playing else { return }
         paused = false
         screen = .gameOver
+        RunLog.shared.gameOverShown()
     }
 
     private func recordGameOver() {

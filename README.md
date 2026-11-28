@@ -27,11 +27,17 @@ The Xcode project is not checked in. `ios/project.yml` is read by XcodeGen, and 
 
 ## Where data lives
 
-The best score, the best round, and the sound and haptics settings are stored on the phone in UserDefaults. Nothing else is stored.
+The best score, the best round, and the sound and haptics settings are stored on the phone in UserDefaults.
+
+The app also keeps a play-data log on the phone: one record for each of the most recent 500 runs, in a JSON file in the app's Application Support folder. A record holds game statistics only: app version and build, run number, start time, the run's seed, round-by-round scores, quotas, pops, leaks, combos and taps, the upgrade cards offered and picked, how the run ended, how many times it was paused, and how quickly Play Again was tapped after a game over. It holds no personal data, no name, no account and no device identifier. The code is in `ios/App/RunLog.swift`.
+
+The title screen shows how many runs are logged, with an Export button and a Clear button. Export writes a text file (a short header with the app version, device model such as "iPhone" and iOS version, then one line per run and the full JSON) and opens the system share sheet. Clear deletes the log after a confirmation.
 
 ## Privacy
 
 There are no accounts, no analytics, no tracking and no ads.
+
+The play-data log never leaves the phone by itself: the app does not upload it anywhere. It leaves the device only if the player taps Export and chooses to share the file themselves. It can be cleared at any time from the title screen.
 
 The only network request is the optional "What would make this better?" feedback note. It sends the app name, the app version, the platform (iOS) and the text the person typed, and nothing else.
 

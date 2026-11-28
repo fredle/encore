@@ -694,9 +694,15 @@ struct TitleOverlay: View {
     @State private var soundOn: Bool = true
     @State private var hapticsOn: Bool = true
     @State private var breathe: Bool = false
+    @ObservedObject private var runLog: RunLog
+    /// Export file, rebuilt when the title appears and when the run count changes.
+    @State private var exportURL: URL? = nil
+    @State private var logStats: RunLogStats? = nil
+    @State private var confirmClear: Bool = false
 
     init(model: GameModel) {
         self.model = model
+        self._runLog = ObservedObject(wrappedValue: RunLog.shared)
     }
 
     var body: some View {
@@ -717,6 +723,8 @@ struct TitleOverlay: View {
                     .padding(.top, 14)
                 Spacer(minLength: 14)
                 toggles
+                playDataRow
+                    .padding(.top, 12)
                 FeedbackButton()
                     .font(UIEncoreFont.label(14, .semibold))
                     .tint(Color.white.opacity(0.6))
@@ -727,6 +735,12 @@ struct TitleOverlay: View {
         .onAppear {
             soundOn = !SoundEngine.shared.isMuted
             hapticsOn = Haptics.shared.isEnabled
+            refreshPlayData()
+        }
+        .onChange(of: runLog.runCount) { _, newCount in
+            if logStats?.runs != newCount {
+                refreshPlayData()
+            }
         }
         .onChange(of: soundOn) { _, on in
             SoundEngine.shared.isMuted = !on
@@ -824,6 +838,83 @@ struct TitleOverlay: View {
                                  offSymbol: "hand.raised.slash.fill",
                                  title: "Haptics")
         }
+    }
+
+    // MARK: Play data (local run log)
+
+    /// Loads the log, then rebuilds the stats and the export file. Never called from `body`.
+    private func refreshPlayData() {
+        RunLog.shared.prepare()
+        logStats = RunLog.shared.stats()
+        exportURL = RunLog.shared.exportFileURL()
+    }
+
+    private var runCountText: String {
+        let n = runLog.runCount
+        return n == 1 ? "1 run logged" : "\(n) runs logged"
+    }
+
+    /// "Play data · N runs logged · Export · Clear", plus two quick stats once there is enough data.
+    private var playDataRow: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 10) {
+                Image(systemName: "chart.bar.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(UIEncoreColor.faintText)
+                    .accessibilityHidden(true)
+                Text("Play data")
+                    .font(UIEncoreFont.label(12, .heavy))
+                    .foregroundStyle(UIEncoreColor.secondaryText)
+                Text(runCountText)
+                    .font(UIEncoreFont.label(12, .semibold))
+                    .foregroundStyle(UIEncoreColor.faintText)
+                if runLog.runCount > 0 {
+                    if let url = exportURL {
+                        ShareLink(item: url) {
+                            Text("Export")
+                                .font(UIEncoreFont.label(12, .bold))
+                                .foregroundStyle(Palette.accent.opacity(0.85))
+                        }
+                    }
+                    Button {
+                        confirmClear = true
+                    } label: {
+                        Text("Clear")
+                            .font(UIEncoreFont.label(12, .bold))
+                            .foregroundStyle(UIEncoreColor.faintText)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            if let stats = logStats, stats.realRuns >= 3 {
+                Text(quickStatsText(stats))
+                    .font(UIEncoreFont.label(11, .semibold))
+                    .foregroundStyle(UIEncoreColor.faintText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .padding(.horizontal, 16)
+        .confirmationDialog("Clear play data?", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("Clear play data", role: .destructive) {
+                RunLog.shared.clear()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This deletes the run log stored on this phone. It cannot be undone.")
+        }
+    }
+
+    private func quickStatsText(_ stats: RunLogStats) -> String {
+        let m = stats.medianRound
+        let median: String = m == m.rounded() ? "\(Int(m))" : String(format: "%.1f", m)
+        var quick: String = "-"
+        if let p = stats.quickRestartPercent {
+            quick = "\(p)%"
+        }
+        return "Median round reached: \(median) · Quick restarts: \(quick)"
     }
 }
 
