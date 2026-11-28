@@ -17,6 +17,10 @@ features.
   that round replays its taps at the same moment and place. So the echo of
   round 1 keeps popping layer 1, the echo of round 2 keeps popping layer 2, and
   you only have to play the newest layer and patch what the echoes miss.
+- Echoes only replay against the orbs that existed when they were recorded: an
+  echo of round k (and any burst it sets off) passes straight through orbs of
+  layers added after round k. The new layer is always yours to pop; old taps
+  spread around the screen can never clear it for you.
 - A tap you missed is recorded too: the orb it should have hit leaks every
   round until you patch it with a live tap, which is then part of that round's
   echo for good. A stray tap may later land on something by luck.

@@ -35,7 +35,8 @@ enum Tuning {
     static let liveReach: Double = 14                // added to orb radius for live taps
     static let echoReach: Double = 14                // added to orb radius for echo taps (no card changes it)
 
-    /// orbCount(layer: round) + 3 + 2 * level
+    /// orbCount(layer: round) + 3 + extraTapsPerLevel * level. Echoes never pop the newest
+    /// layer, so the budget covers the whole new layer plus 3 spare taps for patches and misses.
     static func tapBudget(round: Int, extraTapsLevel: Int) -> Int {
         return orbCount(layer: round) + 3 + extraTapsPerLevel * max(0, extraTapsLevel)
     }
@@ -59,11 +60,11 @@ enum Tuning {
 
     /// Rounds 1...quotaTable.count use the table; after that each round's quota is
     /// ceil(previous * quotaGrowthNum / quotaGrowthDen). Integer maths only, capped at quotaCap.
-    /// 3, 8, 18, 32, 55, 85, 130, 200, 320, 520, then 780, 1170, 1755, 2633, ...
-    /// Tuned for the conductor rule (echo pops score at the player's own combo): in the
-    /// simulator the average bot reaches a median of round 7, the expert 9 and a bot that
-    /// strings its taps through the busiest stretch of echoes 15.
-    static let quotaTable: [Int] = [3, 8, 18, 32, 55, 85, 130, 200, 320, 520]
+    /// 3, 8, 22, 34, 55, 85, 130, 200, 320, 460, then 690, 1035, 1553, 2330, ...
+    /// Tuned for the conductor rule (echo pops score at the player's own combo) and the
+    /// echo layer limit (an echo of round k only pops layers 1...k); see tools-sim/report.md
+    /// for the rounds each simulated player reaches.
+    static let quotaTable: [Int] = [3, 8, 22, 34, 55, 85, 130, 200, 320, 460]
     static let quotaGrowthNum = 150
     static let quotaGrowthDen = 100
     static let quotaCap = 1_000_000_000_000_000

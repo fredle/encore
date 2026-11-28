@@ -68,7 +68,7 @@ enum Tuning {
     static let leakPercent = 10
     static let leakPenaltyMin = 1
     static func leakPenalty(round: Int) -> Int       // max(leakPenaltyMin, ceil(quota * leakPercent / 100)), integer maths
-    static let quotaTable: [Int]                     // [3, 8, 18, 32, 55, 85, 130, 200, 320, 520]
+    static let quotaTable: [Int]                     // [3, 8, 22, 34, 55, 85, 130, 200, 320, 460]
     static let quotaGrowthNum = 150
     static let quotaGrowthDen = 100
     static let quotaCap = 1_000_000_000_000_000
@@ -246,6 +246,15 @@ struct GameCore {
    `orb.radius + reach`; one tap pops at most one orb directly. Live taps are
    recorded as `(tick, x, y)` for this round whether they hit or not, and cost
    one of `tapsLeft`. Echo taps are free and are never re-recorded.
+   **Echo layer limit:** an echo tap with source `.echo(round: k)` only sees
+   orbs with `layer <= k` (splitter children carry their parent's layer).
+   Orbs of newer layers are skipped when choosing the nearest orb, as if they
+   were not there, so `.tap(... hit:)` is false when only newer orbs were in
+   reach. Every blast and aftershock in a chain started by that echo tap skips
+   them too. Live taps and the chains they start can pop any layer. The safety
+   net (rule 9) is not a tap and is not limited: it catches any layer. So in
+   round R the newest layer R can only be popped by the player (or caught by
+   the net).
 6. **Popping** an orb: remove it. Conductor rule: only LIVE pops (a tap, or a
    burst it set off) change the combo. On a live pop, combo becomes `combo + 1`
    if the previous live pop was within the combo window (`comboWindowTicks +
@@ -263,7 +272,8 @@ struct GameCore {
    its centre with radius `blastBaseRadius + blastPerLevel * (level - 1)` and
    pops every orb whose centre is within `radius + orb.radius`, nearest first,
    each as a pop with `byBlast: true`. With aftershock level A, orbs popped by
-   a blast also blast, up to A further chain steps.
+   a blast also blast, up to A further chain steps. A chain started by an echo
+   of round k only pops orbs with `layer <= k` (rule 5).
 8. **Splitter** (card owned): a non-child orb that is popped (by tap or blast)
    spawns children (2, or 3 at level 2) after the pop is scored: radius 0.6x,
    same y, x offset evenly within +/- 0.9 radius (clamped to the field),
@@ -275,7 +285,9 @@ struct GameCore {
    (`wideEchoes`) still has catches left this round (`safetyNet(level)` per
    round, reset at round start), use one: pop the orb as a normal pop (rule 6)
    with source `.echo(round: round - 1)` (`.live` in round 1), `byBlast:
-   false`, no blast, no split, emitting `.orbPopped`. Otherwise remove it,
+   false`, no blast, no split, emitting `.orbPopped`. The net catches orbs of
+   any layer, including the newest; the echo layer limit (rule 5) applies to
+   taps and their chains only. Otherwise remove it,
    subtract `leakPenalty(round:)` from roundScore (floor 0), set combo to 0,
    emit `.orbLeaked` with that penalty.
 10. **Round end**: cleared when `roundScore >= quota`. `offersCard` is true

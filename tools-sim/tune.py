@@ -29,7 +29,7 @@ from multiprocessing import Pool
 
 import core
 from core import GameCore, Tuning, PLAYING, GAME_OVER, ALL_KINDS
-from bots import BOTS, choose_card
+from bots import BOTS, BOT_SEED, choose_card
 import run_sim
 from run_sim import game_seed, FIELD, med, pct
 
@@ -67,7 +67,7 @@ def trace_game(args):
     bot_name, policy, i, max_rounds = args
     seed = game_seed(i)
     c = GameCore(seed, FIELD)
-    bot = BOTS[bot_name](seed ^ 0xB07B07B07 ^ {'careless': 1, 'average': 2, 'expert': 3, 'maestro': 4}[bot_name] * 0x1234567)
+    bot = BOTS[bot_name](seed ^ 0xB07B07B07 ^ BOT_SEED[bot_name] * 0x1234567)
     card_rng = random.Random(seed ^ 0xCA4DCA4D)
     bot.start_round(c)
     rounds = []

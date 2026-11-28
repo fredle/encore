@@ -75,7 +75,7 @@ def double_bit_pattern(d):
 
 # Quota: QUOTA_TABLE[r-1] for rounds 1..len(QUOTA_TABLE); after that each round is
 # ceil(previous * QUOTA_GROWTH_NUM / QUOTA_GROWTH_DEN), integer maths only.
-QUOTA_TABLE = (3, 8, 18, 32, 55, 85, 130, 200, 320, 520)
+QUOTA_TABLE = (3, 8, 22, 34, 55, 85, 130, 200, 320, 460)
 QUOTA_GROWTH_NUM = 150
 QUOTA_GROWTH_DEN = 100
 QUOTA_CAP = 1_000_000_000_000_000
@@ -99,6 +99,10 @@ LIVE_GAIN_PER_LEVEL = 1
 EXTRA_TAPS_PER_LEVEL = 3
 # Blast: an orb popped by a burst (not by the tap itself) is worth this many points.
 BURST_POP_VALUE = 2
+# Echo layer limit: an echo recorded in round k (and any burst it sets off) only sees
+# orbs of layers 1...k; newer layers pass through it. False = the old rule (an echo
+# pops whatever is nearest), kept so before/after can be measured. Swift: always on.
+ECHO_LAYER_LIMIT = True
 
 
 def _quota_rule(round):
@@ -665,12 +669,17 @@ class GameCore:
             self.phase = GAME_OVER
 
     def _resolve_tap(self, x, y, source, reach, events):
+        # Echo layer limit: an echo of round k (and its bursts) ignores orbs of layers > k.
+        # Live taps (max_layer 0 = no limit) can pop anything.
+        max_layer = max(1, source[1]) if (ECHO_LAYER_LIMIT and source != LIVE) else 0
         best = -1
         best_dist = float('inf')
         orbs = self.orbs
         sqrt = math.sqrt
         for k in range(len(orbs)):
             o = orbs[k]
+            if max_layer > 0 and o.layer > max_layer:
+                continue
             dx = o.x - x
             dy = o.y - y
             d = sqrt(dx * dx + dy * dy)
@@ -699,6 +708,8 @@ class GameCore:
                 targets = []
                 for o in self.orbs:
                     if o.id in immune:
+                        continue
+                    if max_layer > 0 and o.layer > max_layer:
                         continue
                     dx = o.x - cx
                     dy = o.y - cy
@@ -792,12 +803,12 @@ def self_check():
         failures.append("quota(1) should be 3, got %d" % Tuning.quota(1))
     if Tuning.quota(2) != 8:
         failures.append("quota(2) should be 8, got %d" % Tuning.quota(2))
-    if Tuning.quota(3) != 18:
-        failures.append("quota(3) should be 18, got %d" % Tuning.quota(3))
-    if Tuning.quota(4) != 32:
-        failures.append("quota(4) should be 32, got %d" % Tuning.quota(4))
-    if Tuning.quota(11) != 780:
-        failures.append("quota(11) should be 780, got %d" % Tuning.quota(11))
+    if Tuning.quota(3) != 22:
+        failures.append("quota(3) should be 22, got %d" % Tuning.quota(3))
+    if Tuning.quota(4) != 34:
+        failures.append("quota(4) should be 34, got %d" % Tuning.quota(4))
+    if Tuning.quota(11) != 690:
+        failures.append("quota(11) should be 690, got %d" % Tuning.quota(11))
     if Tuning.leak_penalty(1) != 1:
         failures.append("leakPenalty(1) should be 1, got %d" % Tuning.leak_penalty(1))
     if Tuning.leak_penalty(4) != 4:
@@ -893,6 +904,62 @@ def self_check():
             failures.append("round 2 should have echo pops")
     if a['echo_l1'] < 1:
         failures.append("echo of round 1 should pop layer 1 orbs in round 2")
+    if ECHO_LAYER_LIMIT:                  # always on in Swift
+        failures.extend(layer_limit_check())
+    return failures
+
+
+def layer_limit_check():
+    """Echo layer limit (port of the Swift self-check block): in round 1 a tap is placed
+    where layer 2's first orb will be at tick T in round 2. In round 2 that echo tap
+    must pass through the orb (no pop, tap shows as a miss); a live tap on the same orb
+    right after must pop it."""
+    failures = []
+    seed = 0xE4C02E0012345678
+    h = 720.0
+    d2 = encore_make_layer(seed, 2, h)[0]
+    t_hit = d2.spawn_tick + Tuning.fall_ticks(2) // 2
+    y_hit = h + d2.radius - d2.speed * float(t_hit - d2.spawn_tick)
+    core = GameCore(seed, h)
+    tapped = []
+    guard = 0
+    while core.phase == PLAYING and guard < 1000:
+        guard += 1
+        if core.tick == t_hit:
+            core.live_tap(d2.x, y_hit)
+        for o in list(core.orbs):
+            if o.layer == 1 and o.id not in tapped and o.y <= h / 2:
+                tapped.append(o.id)
+                core.live_tap(o.x, o.y)
+        core.step()
+    if core.phase != ROUND_CLEARED_NO_OFFER:
+        failures.append("layer limit: round 1 should clear with no card offer")
+        return failures
+    core.begin_next_round(None)
+    echo_popped = False
+    echo_missed = False
+    guard = 0
+    while core.phase == PLAYING and core.tick <= t_hit and guard < 1000:
+        guard += 1
+        at = core.tick
+        for e in core.step():
+            if e[0] == 'orbPopped' and e[1][0] == d2.id:
+                echo_popped = True
+            if (at == t_hit and e[0] == 'tap' and e[3] == ('echo', 1)
+                    and e[1] == d2.x and e[2] == y_hit and not e[4]):
+                echo_missed = True
+    if echo_popped:
+        failures.append("an echo of round 1 must not pop a layer 2 orb")
+    if not echo_missed:
+        failures.append("the round 1 echo tap on the layer 2 orb should show as a miss")
+    live_popped = False
+    for o in list(core.orbs):
+        if o.id == d2.id:
+            for e in core.live_tap(o.x, o.y):
+                if e[0] == 'orbPopped' and e[1][0] == d2.id and e[2] == LIVE:
+                    live_popped = True
+    if not live_popped:
+        failures.append("a live tap should pop the layer 2 orb")
     return failures
 
 

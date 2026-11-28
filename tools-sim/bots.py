@@ -6,8 +6,10 @@ their positions, the current combo/taps left) plus, for the expert only, the
 recorded echo taps (a player who learned the pattern). Its randomness comes from
 its own random.Random, never from the game's SeededRNG.
 """
+import math
 import random
 
+import core as _core          # read _core.ECHO_LAYER_LIMIT at run time (tune.py --set changes it)
 from core import (Tuning, PLAYING, ALL_KINDS, BLAST, AFTERSHOCK, WIDE_ECHOES,
                   SPLITTER, LONG_COMBO, GOLDEN, ECHO_GAIN, LIVE_GAIN, EXTRA_TAPS)
 
@@ -177,21 +179,26 @@ class Expert(Bot):
 
     def start_round(self, core):
         super().start_round(core)
-        # peek at the recorded echo taps for this round: (tick, x, y)
-        self.echo_taps = [(tk, x, y) for tk, lst in enumerate(core.echo_schedule) for (_r, x, y) in lst]
+        # peek at the recorded echo taps for this round: (tick, echo round, x, y)
+        self.echo_taps = [(tk, r, x, y) for tk, lst in enumerate(core.echo_schedule) for (r, x, y) in lst]
 
     def echo_will_pop(self, core, o, speed):
-        """Would some future echo tap land on this orb (using its current path)?"""
+        """Would some future echo tap land on this orb (using its current path)?
+        Under the echo layer limit an echo of round k never pops an orb of a layer > k,
+        so the newest layer is never left to the echoes."""
         t = core.tick
         reach = core.echo_reach + o.radius
         reach2 = reach * reach
         life = o.y / speed                      # ticks until it leaks
-        for (te, ex, ey) in self.echo_taps:
+        limit = _core.ECHO_LAYER_LIMIT
+        for (te, er, ex, ey) in self.echo_taps:
             dt = te - t
             if dt < 0:
                 continue
             if dt >= life:
                 break                           # echo_taps are in tick order
+            if limit and o.layer > er:
+                continue
             dx = o.x - ex
             dy = (o.y - speed * dt) - ey
             if dx * dx + dy * dy <= reach2:
@@ -294,7 +301,51 @@ class Maestro(Bot):
         return None
 
 
-BOTS = {"careless": Careless, "average": Average, "expert": Expert, "maestro": Maestro}
+class Sprayer(Careless):
+    """The owner's complaint: taps spread widely and evenly over the field and over the
+    round's time, never aimed at an orb. From round 2 on it spends its whole budget each
+    round on a regular grid (cells visited in a shuffled order) at evenly spaced ticks
+    with a little jitter. Under the old rule its echoes blanket every later layer.
+    Pure spraying never clears round 1 (quota 3, about one lucky hit), so in round 1 it
+    plays like the careless bot: a player has to clear round 1 before any echo exists,
+    and the complaint is about what the echoes do afterwards."""
+    name = "sprayer"
+    jitter = 3                   # +/- ticks of timing jitter
+
+    def start_round(self, core):
+        super().start_round(core)
+        self.plan = []
+        self.cursor = 0
+        if core.round < 2:
+            return
+        n = max(1, core.tap_budget)
+        w = Tuning.field_width
+        h = core.field_height - HUD_HIDDEN
+        cols = max(1, int(round(math.sqrt(n * w / h))))
+        rows = int(math.ceil(n / float(cols)))
+        cells = [((c + 0.5) * w / cols, (r + 0.5) * h / rows) for r in range(rows) for c in range(cols)]
+        self.rng.shuffle(cells)
+        cells = cells[:n]
+        span = Tuning.round_ticks - 20
+        plan = []
+        for i, (x, y) in enumerate(cells):
+            t = 10 + int((i + 0.5) * span / n) + self.rng.randint(-self.jitter, self.jitter)
+            plan.append((max(0, min(Tuning.round_ticks - 1, t)), x, y))
+        plan.sort()
+        self.plan = plan
+
+    def act(self, core):
+        if core.round < 2:
+            return Careless.act(self, core)
+        if self.cursor < len(self.plan) and core.tick >= self.plan[self.cursor][0] and core.taps_left > 0:
+            _t, x, y = self.plan[self.cursor]
+            self.cursor += 1
+            return (x, y)
+        return None
+
+
+BOTS = {"careless": Careless, "average": Average, "expert": Expert, "maestro": Maestro, "sprayer": Sprayer}
+BOT_SEED = {"careless": 1, "average": 2, "expert": 3, "maestro": 4, "sprayer": 5}
 
 
 # ---------------------------------------------------------------- card policies

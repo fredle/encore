@@ -385,7 +385,7 @@ final class GameModel: ObservableObject {
             Haptics.shared.roundClear()
             if tutorialActive && core.round == 1 {
                 // In place of the plain banner.
-                showCoach("Round 2. Your round 1 taps will replay by themselves - that is your echo. Only tap the NEW, brighter orbs.",
+                showCoach("Round 2. Your round 1 taps will replay by themselves - that is your echo. It only pops the orbs it knows, so tap the NEW, brighter orbs yourself.",
                           focus: .centered, action: .gotIt, ringLayer: 0) { [weak self] in
                     self?.advance(picked: nil)
                 }

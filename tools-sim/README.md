@@ -6,7 +6,7 @@ players, so difficulty and power-up balance can be measured instead of guessed.
 | File | What it is |
 |---|---|
 | `core.py` | Port of `Tuning`, `SeededRNG`, `GameCore`, cards, plus `self_check()` (port of `encoreCoreSelfCheck`) and `determinism_test()`. `python core.py` runs all checks. |
-| `bots.py` | `careless`, `average`, `expert` and `maestro` bots (`maestro` plays for the conductor rule: it spends every tap and strings them just in time through the stretch of the round where most echo taps land) and the card policies `first`, `random`, `none`, `only:<kind>`, `priority` (the old fixed list). |
+| `bots.py` | `careless`, `average`, `expert`, `maestro` and `sprayer` bots (`maestro` plays for the conductor rule: it spends every tap and strings them just in time through the stretch of the round where most echo taps land; `sprayer` is the owner's first-play complaint: from round 2 on it spends its whole budget on an evenly spread grid of taps at evenly spaced ticks, never aiming, and plays round 1 like `careless` because nothing clears round 1 without aiming) and the card policies `first`, `random`, `none`, `only:<kind>`, `priority` (the old fixed list). |
 | `run_sim.py` | Runs N games per (bot, policy) in parallel (multiprocessing), writes `report.md`. Policy `greedy` is a look-ahead (`lookahead_pick`): it plays the next 2 rounds once per offered card on a copy of the game and keeps the card with the best sum of score/quota. |
 | `tune.py` | Tuning experiments: `trace` (play with quota 0, record points and leaks per round), `fit` (replay traces exactly under many quota/leak rules), `cards` (each card alone against no cards), `full` (real games, compact metrics). |
 | `what_if.py` | Optional: a few variants of `core.py`'s module-level parameters, single process. |
@@ -27,10 +27,25 @@ players, so difficulty and power-up balance can be measured instead of guessed.
 `core.py` keeps every number the rebalance introduced as a module-level parameter, with the
 shipped value as default (same names as `Tuning.swift`, upper-case):
 `QUOTA_TABLE`, `QUOTA_GROWTH_NUM/DEN`, `LEAK_PERCENT`, `LEAK_MIN`, `SAFETY_NET_PER_LEVEL`,
-`SPLITTER_CHILD_VALUE`, `SPLITTER_CHILD_SPEED`, `SPLITTER_CHILDREN_FADE` (always on in Swift).
+`SPLITTER_CHILD_VALUE`, `SPLITTER_CHILD_SPEED`, `SPLITTER_CHILDREN_FADE` (always on in Swift),
+`ECHO_LAYER_LIMIT` (always on in Swift).
+
+## Echo layer limit
+
+An echo recorded in round k (source `('echo', k)`) only sees orbs with `layer <= k`: newer orbs are
+skipped when it picks the nearest orb (so its `tap` event is a miss when only newer orbs were in reach)
+and every blast/aftershock in a chain it starts skips them too. Splitter children carry the parent's
+layer. Live taps and their chains are not limited; the Safety Net is not a tap and catches any layer.
+`ECHO_LAYER_LIMIT = False` restores the old rule for before/after runs, e.g.
+`python tune.py full --n 300 --set ECHO_LAYER_LIMIT=False`. Bots read the switch at run time:
+the expert's echo peek skips echo taps from rounds older than the orb's layer, so it never leaves the
+newest layer to the echoes. `self_check()` includes `layer_limit_check()` (an echo of round 1 placed on
+a layer-2 orb in round 2 must miss it; a live tap right after must pop it); it only runs while the switch
+is on.
 Quota and leak penalty use integer maths only (no `pow`), so Python and Swift agree exactly.
 
-Bots: the average and expert bots treat splitter children as a bonus and tap one only when
+Bots: the average and maestro bots always tap the newest layer themselves (plus last round's leaks),
+which is exactly right under the layer limit. The average and expert bots treat splitter children as a bonus and tap one only when
 they have more taps left than the orbs they still mean to tap (`Bot.child_ok`); before this they
 spent their spare taps on children and let the new layer leak. The careless bot still taps
 anything. Without the Splitter card the bots behave exactly as before.

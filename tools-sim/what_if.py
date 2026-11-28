@@ -10,9 +10,10 @@ import run_sim
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 60
 
-DEFAULTS = {k: getattr(core, k) for k in ("LEAK_PERCENT", "QUOTA_GROWTH_NUM", "SPLITTER_CHILD_VALUE")}
+DEFAULTS = {k: getattr(core, k) for k in ("LEAK_PERCENT", "QUOTA_GROWTH_NUM", "SPLITTER_CHILD_VALUE", "ECHO_LAYER_LIMIT")}
 VARIANTS = {
     "shipped": {},
+    "old rule: echoes pop any layer": {"ECHO_LAYER_LIMIT": False},
     "leak 5%": {"LEAK_PERCENT": 5},
     "leak 15%": {"LEAK_PERCENT": 15},
     "late growth x1.4": {"QUOTA_GROWTH_NUM": 140},

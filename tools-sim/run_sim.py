@@ -12,7 +12,7 @@ import time
 from multiprocessing import Pool
 
 from core import (GameCore, Tuning, PLAYING, GAME_OVER, ALL_KINDS, self_check, determinism_test)
-from bots import BOTS, choose_card
+from bots import BOTS, BOT_SEED, choose_card
 
 POLICIES = ["first", "random", "greedy"]
 MASK = (1 << 64) - 1
@@ -70,7 +70,7 @@ def play(bot_name, policy, i, field=FIELD, max_rounds=MAX_ROUNDS):
     """One full game. Returns a plain dict of per-run records."""
     seed = game_seed(i)
     core = GameCore(seed, field)
-    bot = BOTS[bot_name](seed ^ 0xB07B07B07 ^ {'careless': 1, 'average': 2, 'expert': 3, 'maestro': 4}[bot_name] * 0x1234567)
+    bot = BOTS[bot_name](seed ^ 0xB07B07B07 ^ BOT_SEED[bot_name] * 0x1234567)
     card_rng = random.Random(seed ^ 0xCA4DCA4D)
     bot.start_round(core)
     budgets = [core.tap_budget]
@@ -242,13 +242,14 @@ def cards_section(runs, label):
             + table(rows, header))
 
 
-# Before the quota / leak / card rebalance (previous report, old rules, N = 400, random
-# cards unless noted; the old 'greedy' was a fixed priority list).
+# Before the echo layer limit: ECHO_LAYER_LIMIT = False with the old quota table
+# (3, 8, 18, 32, 55, 85, 130, 200, 320, 520), N = 300, same seeds, random cards unless noted.
 BEFORE = {
-    "r1": "76%", "careless": "14", "average": "15", "expert": "15",
-    "a39clear": "99-100%", "a39ratio": "5.6-11.8", "near_a": "42%", "near_e": "40%",
-    "sec": "120", "gap": "2 (fixed list)", "greedy_pick": "Echo Gain 100%, Wide Echoes 0%, Splitter 0%",
-    "first_dev": "<= 1",
+    "r1": "97%", "careless": "9", "average": "9", "expert": "12", "maestro": "15.5", "sprayer": "2",
+    "a39clear": "75-100%", "a39ratio": "1.33-1.62", "near_a": "49%", "near_e": "37%",
+    "sec": "72", "gap": "careless 9; average 11; expert 7; maestro 6.5",
+    "greedy_pick": "careless 6-79%; average 2-79%; expert 6-72%; maestro 5-75%",
+    "first_dev": "see old report",
 }
 
 
@@ -271,6 +272,8 @@ def before_after(results):
         ratios.append(med([x[1] / x[2] for x in rs]))
     picks, devs, gaps = [], [], []
     for b in BOTS:
+        if b == "sprayer":
+            continue
         gaps.append("%s %s" % (b, fmt(medr(b, "greedy") - medr(b))))
         offered = {k: 0 for k in ALL_KINDS}
         picked = {k: 0 for k in ALL_KINDS}
@@ -290,14 +293,16 @@ def before_after(results):
     rows = [
         ["careless round 1 clear", ">= 95%", BEFORE["r1"], fmt(r1, 0) + "%"],
         ["median rounds careless", "6-9", BEFORE["careless"], fmt(medr("careless"))],
-        ["median rounds average", "11-14", BEFORE["average"], fmt(medr("average"))],
+        ["median rounds average", "9-13", BEFORE["average"], fmt(medr("average"))],
         ["median rounds expert", ">= average + 2", BEFORE["expert"], fmt(medr("expert"))],
+        ["median rounds maestro", "> expert", BEFORE["maestro"], fmt(medr("maestro"))],
+        ["median rounds sprayer", "<= careless", BEFORE["sprayer"], fmt(medr("sprayer"))],
         ["average r3-9 clear rate", "85-97% each", BEFORE["a39clear"], "%.0f-%.0f%%" % (min(clears), max(clears))],
         ["average r3-9 med score/quota", "1.2-2.5", BEFORE["a39ratio"], "%.2f-%.2f" % (min(ratios), max(ratios))],
         ["losses <15% short (avg / exp)", ">= 45%", BEFORE["near_a"] + " / " + BEFORE["near_e"],
          "%.0f%% / %.0f%%" % (near("average"), near("expert"))],
         ["average median run length (s)", "90-130", BEFORE["sec"], fmt(medr("average") * 8)],
-        ["greedy - random median", "<= ~1.5", BEFORE["gap"], "; ".join(gaps)],
+        ["greedy - random median", "<= ~2", BEFORE["gap"], "; ".join(gaps)],
         ["greedy pick rate range when offered", "no 0%, no 100%", BEFORE["greedy_pick"], "; ".join(picks)],
         ["max |first-pick median - median|", "<= ~2", BEFORE["first_dev"], "; ".join(devs)],
     ]
@@ -308,10 +313,10 @@ def build_report(results, n, max_rounds, checks, elapsed):
     L = []
     L.append("# Encore simulator report")
     L.append("")
-    L.append("## Before vs after (quota table + x1.5 growth, leaks cost 10% of quota, card rebalance)")
-    L.append("'Before' = the previous report (old rules). 'After' = this run, random cards unless the row "
-             "says greedy. 'greedy' is now a look-ahead policy (plays the next 2 rounds with each offered "
-             "card on a copy of the game and keeps the best); the old fixed priority list is 'priority' in bots.py.")
+    L.append("## Generated table: before vs after the echo layer limit")
+    L.append("'Before' = ECHO_LAYER_LIMIT False with the old quota table (N = 300, same seeds). 'After' = this run "
+             "(echo layer limit on, new quota table), random cards unless the row says greedy. 'greedy' is a "
+             "look-ahead policy (plays the next 2 rounds with each offered card on a copy of the game and keeps the best).")
     L.append("```")
     L.append(before_after(results))
     L.append("```")

@@ -737,18 +737,31 @@ struct GameCore {
     }
 
     /// Resolves one tap (live or echo): nearest orb within reach pops, then any blast chain.
+    /// Echo layer limit: an echo recorded in round k, and every burst it sets off, only sees
+    /// orbs of layers 1...k. Orbs of newer layers pass through it as if they were not there,
+    /// so the newest layer is always the player's to pop. Live taps and their bursts can pop
+    /// anything. (The safety net is not a tap and is not limited.)
     private mutating func resolveTap(x: Double, y: Double, source: TapSource, reach: Double, events: inout [GameEvent]) {
+        let maxLayer: Int
+        switch source {
+        case .live:
+            maxLayer = 0                       // 0 = no limit
+        case .echo(round: let recordedIn):
+            maxLayer = max(1, recordedIn)
+        }
         var best: Int = -1
         var bestDist: Double = Double.greatestFiniteMagnitude
         var k: Int = 0
         while k < orbs.count {
             let o: Orb = orbs[k]
-            let dx: Double = o.x - x
-            let dy: Double = o.y - y
-            let d: Double = (dx * dx + dy * dy).squareRoot()
-            if d <= o.radius + reach && d < bestDist {
-                best = k
-                bestDist = d
+            if maxLayer == 0 || o.layer <= maxLayer {
+                let dx: Double = o.x - x
+                let dy: Double = o.y - y
+                let d: Double = (dx * dx + dy * dy).squareRoot()
+                if d <= o.radius + reach && d < bestDist {
+                    best = k
+                    bestDist = d
+                }
             }
             k += 1
         }
@@ -773,6 +786,7 @@ struct GameCore {
                 var targets: [EncoreTarget] = []
                 for o in orbs {
                     if immune.contains(o.id) { continue }
+                    if maxLayer > 0 && o.layer > maxLayer { continue }
                     let dx: Double = o.x - centre.x
                     let dy: Double = o.y - centre.y
                     let d: Double = (dx * dx + dy * dy).squareRoot()
@@ -899,9 +913,9 @@ func encoreCoreSelfCheck() -> [String] {
 
     if Tuning.quota(round: 1) != 3 { failures.append("quota(1) should be 3, got \(Tuning.quota(round: 1))") }
     if Tuning.quota(round: 2) != 8 { failures.append("quota(2) should be 8, got \(Tuning.quota(round: 2))") }
-    if Tuning.quota(round: 3) != 18 { failures.append("quota(3) should be 18, got \(Tuning.quota(round: 3))") }
-    if Tuning.quota(round: 4) != 32 { failures.append("quota(4) should be 32, got \(Tuning.quota(round: 4))") }
-    if Tuning.quota(round: 11) != 780 { failures.append("quota(11) should be 780, got \(Tuning.quota(round: 11))") }
+    if Tuning.quota(round: 3) != 22 { failures.append("quota(3) should be 22, got \(Tuning.quota(round: 3))") }
+    if Tuning.quota(round: 4) != 34 { failures.append("quota(4) should be 34, got \(Tuning.quota(round: 4))") }
+    if Tuning.quota(round: 11) != 690 { failures.append("quota(11) should be 690, got \(Tuning.quota(round: 11))") }
     if Tuning.leakPenalty(round: 1) != 1 { failures.append("leakPenalty(1) should be 1, got \(Tuning.leakPenalty(round: 1))") }
     if Tuning.leakPenalty(round: 4) != 4 { failures.append("leakPenalty(4) should be 4, got \(Tuning.leakPenalty(round: 4))") }
     if Tuning.orbCount(layer: 1) != 6 { failures.append("round 1 should have 6 orbs") }
@@ -994,6 +1008,82 @@ func encoreCoreSelfCheck() -> [String] {
     if a.echoLayer1PopsInRound2 < 1 {
         failures.append("echo of round 1 should pop layer 1 orbs in round 2")
     }
+    failures.append(contentsOf: encoreLayerLimitSelfCheck())
+    return failures
+}
+
+/// Echo layer limit: in round 1 a tap is placed where layer 2's first orb will be at tick T
+/// of round 2. In round 2 that echo tap must pass through the orb (no pop, the tap shows as
+/// a miss); a live tap on the same orb right after must pop it. Mirrors tools-sim/core.py
+/// layer_limit_check().
+func encoreLayerLimitSelfCheck() -> [String] {
+    var failures: [String] = []
+    let seed: UInt64 = 0xE4C0_2E00_1234_5678
+    let height: Double = 720
+    let defs: [EncoreOrbDef] = encoreMakeLayer(seed: seed, layer: 2, fieldHeight: height)
+    guard let d2 = defs.first else {
+        failures.append("layer limit: layer 2 has no orbs")
+        return failures
+    }
+    let hitTick: Int = d2.spawnTick + Tuning.fallTicks(layer: 2) / 2
+    let hitY: Double = height + d2.radius - d2.speed * Double(hitTick - d2.spawnTick)
+
+    var core = GameCore(seed: seed, fieldHeight: height)
+    var tapped: [Int] = []
+    var guardTicks: Int = 0
+    while core.phase == .playing && guardTicks < 1000 {
+        guardTicks += 1
+        if core.tick == hitTick {
+            _ = core.liveTap(x: d2.x, y: hitY)
+        }
+        let snapshot: [Orb] = core.orbs
+        for o in snapshot where o.layer == 1 && !tapped.contains(o.id) && o.y <= height / 2 {
+            tapped.append(o.id)
+            _ = core.liveTap(x: o.x, y: o.y)
+        }
+        _ = core.step()
+    }
+    if core.phase != .roundCleared(offersCard: false) {
+        failures.append("layer limit: round 1 should clear with no card offer")
+        return failures
+    }
+    core.beginNextRound(picked: nil)
+
+    var echoPopped: Bool = false
+    var echoMissed: Bool = false
+    guardTicks = 0
+    while core.phase == .playing && core.tick <= hitTick && guardTicks < 1000 {
+        guardTicks += 1
+        let at: Int = core.tick
+        let events: [GameEvent] = core.step()
+        for e in events {
+            switch e {
+            case .orbPopped(orb: let orb, source: _, points: _, combo: _, byBlast: _):
+                if orb.id == d2.id { echoPopped = true }
+            case .tap(x: let tx, y: let ty, source: let source, hit: let hit):
+                if at == hitTick && source == TapSource.echo(round: 1) && !hit
+                    && abs(tx - d2.x) < 0.001 && abs(ty - hitY) < 0.001 {
+                    echoMissed = true
+                }
+            default:
+                break
+            }
+        }
+    }
+    if echoPopped { failures.append("an echo of round 1 must not pop a layer 2 orb") }
+    if !echoMissed { failures.append("the round 1 echo tap on the layer 2 orb should show as a miss") }
+
+    var livePopped: Bool = false
+    if let target = core.orbs.first(where: { (o: Orb) -> Bool in o.id == d2.id }) {
+        let events: [GameEvent] = core.liveTap(x: target.x, y: target.y)
+        for e in events {
+            if case .orbPopped(orb: let orb, source: let source, points: _, combo: _, byBlast: _) = e,
+               orb.id == d2.id, source == TapSource.live {
+                livePopped = true
+            }
+        }
+    }
+    if !livePopped { failures.append("a live tap should pop the layer 2 orb") }
     return failures
 }
 #endif
