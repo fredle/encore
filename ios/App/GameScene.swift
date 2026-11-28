@@ -368,12 +368,15 @@ final class GameScene: SKScene {
         switch event {
         case .orbSpawned(let orb):
             return (kind == .splitter && orb.isChild) || (kind == .golden && orb.isGolden)
-        case .tap(x: _, y: _, source: let source, hit: let hit):
-            return kind == .wideEchoes && hit && source != TapSource.live
+        case .tap(x: _, y: _, source: _, hit: _):
+            return false
         case .tapRefused(x: _, y: _):
             return false
-        case .orbPopped(orb: _, source: let source, points: _, combo: let combo, byBlast: _):
+        case .orbPopped(orb: let orb, source: let source, points: _, combo: let combo, byBlast: let byBlast):
             switch kind {
+            case .wideEchoes:
+                // A safety-net catch is the only pop that happens at the floor.
+                return orb.y <= 0 && !byBlast
             case .liveGain:
                 return source == TapSource.live
             case .echoGain:
@@ -686,7 +689,7 @@ final class GameScene: SKScene {
         var echoChainPops = 0
         let liveGainLevel = model.core.level(of: .liveGain)
         let echoGainLevel = model.core.level(of: .echoGain)
-        let reachScale = CGFloat(model.core.echoReach / Tuning.echoReach)
+        let reachScale = CGFloat(model.core.echoReach / Tuning.echoReach)   // always 1 now (no card widens echoes)
         var calloutKind: CardKind? = model.tutorialCalloutKind
         for event in events {
             if let kind = calloutKind, calloutMatches(kind, event) {
@@ -711,15 +714,15 @@ final class GameScene: SKScene {
 
             case .orbPopped(orb: let orb, source: let source, points: let points, combo: let combo, byBlast: let byBlast):
                 lastPopX = CGFloat(orb.x)
-                var gainTag = 0
+                var gainTag = ""
                 switch source {
                 case .live:
-                    gainTag = liveGainLevel > 0 ? 1 + 2 * liveGainLevel : 0
+                    gainTag = liveGainLevel > 0 ? "\(Tuning.liveGain(level: liveGainLevel))" : ""
                     if newest == 1 {
                         model.raiseHint(.fillBar)
                     }
                 case .echo(round: let r):
-                    gainTag = echoGainLevel > 0 ? 1 + echoGainLevel : 0
+                    gainTag = echoGainLevel > 0 ? Tuning.echoGainText(level: echoGainLevel) : ""
                     if r >= 1 && r <= echoBlinkFrames.count {
                         echoBlinkFrames[r - 1] = 10
                     }
@@ -854,7 +857,7 @@ final class GameScene: SKScene {
     }
 
     /// `liveGold`: Live Gain owned, your ring turns gold. `reachScale`: echo reach over the
-    /// base reach (Wide Echoes draws the ghost larger per level). `echoBright`: Echo Gain owned.
+    /// base reach (1 now that no card widens echoes). `echoBright`: Echo Gain owned.
     private func showTap(at point: CGPoint, source: TapSource, hit: Bool,
                          liveGold: Bool, reachScale: CGFloat, echoBright: Bool) {
         switch source {
@@ -887,8 +890,8 @@ final class GameScene: SKScene {
               action: act.refuse, essential: true)
     }
 
-    /// `gainTag`: the Live Gain / Echo Gain multiplier to tag the "+N" with, 0 for none.
-    private func showPop(_ orb: Orb, newest: Int, points: Int, combo: Int, source: TapSource, byBlast: Bool, gainTag: Int) {
+    /// `gainTag`: the Live Gain / Echo Gain multiplier to tag the "+N" with ("3", "1.5"), "" for none.
+    private func showPop(_ orb: Orb, newest: Int, points: Int, combo: Int, source: TapSource, byBlast: Bool, gainTag: String) {
         // Drop the orb's node now so the pop reads instantly.
         if let node = orbNodes.removeValue(forKey: orb.id) {
             node.removeFromParent()
@@ -932,7 +935,7 @@ final class GameScene: SKScene {
         }
         let text = "+\(points)"
         let baseSize: CGFloat = isLive ? 20 + 1.3 * CGFloat(min(max(combo, 1), 10) - 1) : 15
-        let fontSize: CGFloat = gainTag > 0 ? baseSize + (isLive ? 5 : 2) : baseSize
+        let fontSize: CGFloat = !gainTag.isEmpty ? baseSize + (isLive ? 5 : 2) : baseSize
         let label = SKLabelNode(fontNamed: "AvenirNext-Heavy")
         label.text = text
         label.fontSize = fontSize
@@ -955,7 +958,7 @@ final class GameScene: SKScene {
         shadow.zPosition = -0.5
         label.addChild(shadow)
 
-        if gainTag > 0 {
+        if !gainTag.isEmpty {
             // Small "×3" tag to the right of the number, so the gain card is visible.
             let tag = SKLabelNode(fontNamed: "AvenirNext-Heavy")
             tag.text = "×\(gainTag)"

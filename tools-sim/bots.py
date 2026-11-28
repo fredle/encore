@@ -26,6 +26,7 @@ class Bot:
         self.rng = random.Random(seed)
         self.leaked_prev = set()
         self.leaked_cur = set()
+        self.done = set()
         self.info = {}
         self.last_tap_tick = -100
         self.round_seen = 0
@@ -34,6 +35,7 @@ class Bot:
     def start_round(self, core):
         self.leaked_prev = self.leaked_cur
         self.leaked_cur = set()
+        self.done = set()
         self.info = {}
         self.last_tap_tick = -100
         self.round_seen = core.round
@@ -44,6 +46,24 @@ class Bot:
                 oid = e[1][0]
                 if oid < CHILD_ID_BASE:      # child ids are not stable between rounds
                     self.leaked_cur.add(oid)
+                    self.done.add(oid)
+            elif e[0] == 'orbPopped':
+                oid = e[1][0]
+                if oid < CHILD_ID_BASE:
+                    self.done.add(oid)
+
+    def taps_needed(self, core):
+        """Taps still needed this round for orbs the bot means to tap itself: the newest
+        layer's orbs not yet popped or leaked, plus last round's leaks not yet resolved."""
+        newest = core.round * 100
+        n = Tuning.orb_count(core.round)
+        done_new = sum(1 for oid in self.done if newest <= oid < newest + 100)
+        patch = sum(1 for oid in self.leaked_prev if oid not in self.done)
+        return (n - done_new) + patch
+
+    def child_ok(self, core, o, reserve=0):
+        """Splitter children are a bonus: only tap one with taps to spare."""
+        return core.taps_left - reserve > self.taps_needed(core)
 
     # -- helpers
     def delay(self, scale=1.0):
@@ -123,7 +143,9 @@ class Average(Bot):
     min_gap = 8
     reserve_until = 360          # keeps 1 tap back until the last 2 seconds
 
-    def wanted(self, core, o):
+    def wanted(self, core, o, reserve):
+        if o.is_child:
+            return self.child_ok(core, o, reserve)
         return o.layer == core.round or o.id in self.leaked_prev
 
     def act(self, core):
@@ -135,7 +157,7 @@ class Average(Bot):
         best = None
         for o in core.orbs:
             inf = self.info.get(o.id)
-            if inf is None or inf[2] or t < inf[0] or not self.wanted(core, o):
+            if inf is None or inf[2] or t < inf[0] or not self.wanted(core, o, reserve):
                 continue
             # most urgent first: lowest on the field
             if best is None or o.y < best.y:
@@ -186,6 +208,8 @@ class Expert(Bot):
             inf = self.info.get(o.id)
             if inf is None or inf[2] or t < inf[0]:
                 continue
+            if o.is_child and not self.child_ok(core, o):
+                continue
             speed = core.speeds[i]
             if o.id not in self.leaked_prev and self.echo_will_pop(core, o, speed):
                 continue
@@ -206,12 +230,79 @@ class Expert(Bot):
         return None
 
 
-BOTS = {"careless": Careless, "average": Average, "expert": Expert}
+
+class Maestro(Bot):
+    """Plays for the conductor rule: spends every tap, and strings them just in time
+    through the stretch of the round where most echo taps land."""
+    name = "maestro"
+    reaction_ticks = 11
+    aim_sigma = 5.0
+    min_gap = 5
+    retry_limit = 3
+    urgent_ticks = 30
+    slack = 3                    # refresh the chain this many ticks before it lapses
+
+    def start_round(self, core):
+        super().start_round(core)
+        ticks = [tk for tk, lst in enumerate(core.echo_schedule) for _ in lst]
+        self.echo_ticks = ticks
+        step = max(6, core.combo_window - self.slack)
+        length = core.tap_budget * step
+        best_t, best_n = 0, -1
+        for t0 in range(0, max(1, Tuning.round_ticks - 30), 6):
+            n = sum(1 for tk in ticks if t0 <= tk <= t0 + length)
+            if n > best_n:
+                best_n, best_t = n, t0
+        self.chain_start = best_t
+        self.chain_end = best_t + length
+
+    def act(self, core):
+        self.register(core)
+        t = core.tick
+        if core.taps_left <= 0 or t - self.last_tap_tick < self.min_gap:
+            return None
+        ready = []
+        for i, o in enumerate(core.orbs):
+            inf = self.info.get(o.id)
+            if inf is None or inf[2] or t < inf[0]:
+                continue
+            needed = (not o.is_child) and (o.layer == core.round or o.id in self.leaked_prev)
+            ready.append((0 if needed else 1, o.y / core.speeds[i], o))
+        if not ready:
+            return None
+        ready.sort(key=lambda p: (p[0], p[1]))
+        needed = [p for p in ready if p[0] == 0]
+        # 1. never let a needed orb leak
+        if needed and (needed[0][1] <= self.urgent_ticks or t >= Tuning.round_ticks - 40):
+            return self.tap_orb(core, needed[0][2])
+        still = self.taps_needed(core)
+        spare = core.taps_left - still
+        in_chain = self.chain_start <= t <= self.chain_end
+        live = core.combo > 0 and core.combo_ticks_left > 0
+        if live and core.combo_ticks_left <= self.slack:
+            # keep the chain alive: a needed orb if there is one, else spend a spare tap
+            if needed:
+                return self.tap_orb(core, needed[0][2])
+            if spare > 0 and in_chain:
+                return self.tap_orb(core, min(ready, key=lambda p: p[1])[2])
+            return None
+        if not live and in_chain:
+            if needed:
+                return self.tap_orb(core, needed[0][2])
+            if spare > 0:
+                return self.tap_orb(core, min(ready, key=lambda p: p[1])[2])
+        return None
+
+
+BOTS = {"careless": Careless, "average": Average, "expert": Expert, "maestro": Maestro}
 
 
 # ---------------------------------------------------------------- card policies
 
-# Priority for the "greedy" policy (first match among the offered cards wins).
+# Priority for the old fixed-order policy, now called "priority" (first match among the
+# offered cards wins). The "greedy" policy is run_sim.lookahead_pick: it plays the next
+# two rounds once per offered card on a copy of the game and keeps the best. This list
+# was written for the pre-rebalance cards and is kept only for comparison.
 # Reasoning: score = value * min(combo,10) * gain per pop, and from round ~4 on
 # most pops are echo pops, so Echo Gain multiplies the largest share of points.
 # Golden multiplies every pop by ~1.57x (2x at level 2) for free. Long Combo
@@ -229,6 +320,11 @@ def choose_card(policy, offer, rng):
         return kinds[0]
     if policy == "random":
         return rng.choice(kinds)
-    if policy == "greedy":
+    if policy == "none":
+        return None                     # never take a card (baseline)
+    if policy.startswith("only:"):      # take that card whenever offered, nothing else
+        k = policy[5:]
+        return k if k in kinds else None
+    if policy == "priority":
         return min(kinds, key=GREEDY_PRIORITY.index)
     raise ValueError(policy)

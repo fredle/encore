@@ -1615,7 +1615,7 @@ enum EncoreCardArt {
         case .blast, .aftershock: return 0.55
         case .splitter: return 0.9
         case .longCombo: return 0.35
-        case .wideEchoes: return 0.8
+        case .wideEchoes: return 0.7
         case .golden, .extraTaps, .echoGain, .liveGain: return 0.25
         }
     }
@@ -1670,29 +1670,37 @@ enum EncoreCardArt {
             dot(&ctx, c, CGFloat(7.0 + 1.5 * wave), Palette.gold)
             ring(&ctx, c, CGFloat(10.0 + 4.0 * wave), Palette.gold.opacity(0.25 + 0.5 * wave), 1.5)
         case .extraTaps:
-            // Tap pips, the last two gold, with "+2".
+            // Tap pips, the last two gold, with the number of extra taps.
             for i in 0..<5 {
                 let x = c.x + CGFloat(i - 2) * 9
                 let bonus: Bool = i >= 3
                 let r: CGFloat = bonus ? CGFloat(3.5 + 1.2 * wave) : 3.5
                 dot(&ctx, CGPoint(x: x, y: c.y + 10), r, bonus ? Palette.gold : Color.white.opacity(0.7))
             }
-            label(&ctx, "+2", CGPoint(x: c.x + 13, y: c.y - 8), Palette.gold, 15)
+            label(&ctx, "+\(Tuning.extraTapsPerLevel)", CGPoint(x: c.x + 13, y: c.y - 8), Palette.gold, 15)
         case .echoGain:
             // A ghost ring with its multiplier.
             ctx.stroke(circle(c, 15), with: .color(accent.opacity(0.4 + 0.5 * wave)),
                        style: StrokeStyle(lineWidth: 2.5, dash: [4, 3]))
-            label(&ctx, "×\(1 + level)", c, Color.white, 15)
+            label(&ctx, "×\(Tuning.echoGainText(level: level))", c, Color.white, 13)
         case .liveGain:
             // Your (gold) tap ring with its multiplier.
             ring(&ctx, c, CGFloat(13.0 + 4.0 * wave), Palette.gold.opacity(0.9), 2.5)
-            label(&ctx, "×\(1 + 2 * level)", c, Palette.gold, 15)
+            label(&ctx, "×\(Tuning.liveGain(level: level))", c, Palette.gold, 15)
         case .wideEchoes:
-            // A ghost ring growing past its old reach.
-            dot(&ctx, c, 4, Color.white.opacity(0.8))
-            ring(&ctx, c, 9, accent.opacity(0.3), 1.5)
-            ctx.stroke(circle(c, CGFloat(9.0 + 17.0 * p)), with: .color(accent.opacity(1.0 - 0.7 * p)),
-                       style: StrokeStyle(lineWidth: 2.5, dash: [4, 3]))
+            // Safety Net: an orb falls to the floor and is caught there with a ring.
+            let floorY: CGFloat = c.y + 18
+            var floorLine = Path()
+            floorLine.move(to: CGPoint(x: c.x - 22, y: floorY))
+            floorLine.addLine(to: CGPoint(x: c.x + 22, y: floorY))
+            ctx.stroke(floorLine, with: .color(accent.opacity(0.8)), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            if p < 0.6 {
+                let fall: Double = p / 0.6
+                dot(&ctx, CGPoint(x: c.x, y: c.y - 20 + CGFloat(34.0 * fall)), 5, Color.white.opacity(0.85))
+            } else {
+                let q: Double = (p - 0.6) / 0.4
+                ring(&ctx, CGPoint(x: c.x, y: floorY - 4), CGFloat(5.0 + 12.0 * q), accent.opacity(1.0 - q), 2.5)
+            }
         case .longCombo:
             // A clock arc draining slowly.
             ring(&ctx, c, 18, Color.white.opacity(0.15), 3)

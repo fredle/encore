@@ -49,13 +49,13 @@ fileprivate func encoreMix(_ a: UInt64, _ b: UInt64) -> UInt64 {
 enum CardKind: String, CaseIterable, Hashable {
     case blast        // an orb popped by a tap bursts and pops orbs near it
     case aftershock   // orbs popped by a burst also burst (one more chain step per level); only offered once blast is owned
-    case wideEchoes   // echo taps reach further
-    case splitter     // a popped falling orb splits into 2 small orbs (3 at level 2)
+    case wideEchoes   // "Safety Net": the first Tuning.safetyNetPerLevel * level orbs that would leak each round are caught and popped by the newest echo
+    case splitter     // a popped falling orb splits into 2 small orbs (3 at level 2), worth Tuning.splitterChildValue each
     case longCombo    // combo window lasts longer
     case golden       // about one orb in seven is golden and worth more
-    case echoGain     // echo pops score x(1 + level)
-    case liveGain     // your own pops score x(1 + 2 * level)
-    case extraTaps    // +2 taps per round per level
+    case echoGain     // echo pops score x(1 + 0.5 * level)
+    case liveGain     // your own pops score x(1 + Tuning.liveGainPerLevel * level)
+    case extraTaps    // +Tuning.extraTapsPerLevel taps per round per level
 }
 
 struct Card: Identifiable, Equatable {
@@ -100,22 +100,22 @@ fileprivate func encoreMakeCard(kind: CardKind, level: Int) -> Card {
         symbol = "sparkles"
         detail = level <= 1 ? "Orbs popped by a burst burst too." : "Burst chains go one more step."
     case .wideEchoes:
-        title = "Wide Echoes"
-        symbol = "circle.grid.cross.fill"
-        detail = level <= 1 ? "Echo taps reach further, so echoes miss less." : "Echo taps reach even further, so echoes miss even less."
+        title = "Safety Net"
+        symbol = "shield.lefthalf.filled"
+        detail = "The first \(Tuning.safetyNet(level: level)) orbs to reach the bottom each round are caught and popped."
     case .splitter:
         title = "Splitter"
         symbol = "arrow.triangle.branch"
-        detail = level <= 1 ? "Popped orbs split into 2 small orbs - more to pop, more points." : "Popped orbs split into 3 small orbs."
+        detail = level <= 1 ? "Popped orbs split into 2 small orbs worth \(Tuning.splitterChildValue) points each." : "Popped orbs split into 3 small orbs."
     case .longCombo:
         title = "Long Combo"
         symbol = "timer"
         if level <= 1 {
-            detail = "Combos last 50% longer between pops."
+            detail = "Combos last a third longer between pops."
         } else if level == 2 {
-            detail = "Combos last twice as long between pops."
+            detail = "Combos last two thirds longer between pops."
         } else {
-            detail = "Combos last 2.5x as long between pops."
+            detail = "Combos last twice as long between pops."
         }
     case .golden:
         title = "Golden"
@@ -124,21 +124,15 @@ fileprivate func encoreMakeCard(kind: CardKind, level: Int) -> Card {
     case .echoGain:
         title = "Echo Gain"
         symbol = "waveform"
-        if level <= 1 {
-            detail = "Every echo pop scores double."
-        } else if level == 2 {
-            detail = "Every echo pop scores triple."
-        } else {
-            detail = "Every echo pop scores x\(1 + level)."
-        }
+        detail = "Every echo pop scores x\(Tuning.echoGainText(level: level))."
     case .liveGain:
         title = "Live Gain"
         symbol = "hand.tap.fill"
-        detail = "Your own pops score x\(1 + 2 * level)."
+        detail = "Your own pops score x\(Tuning.liveGain(level: level))."
     case .extraTaps:
         title = "Extra Taps"
         symbol = "plus.circle.fill"
-        detail = level <= 1 ? "+2 taps every round." : "+2 more taps every round (+\(2 * level) in all)."
+        detail = level <= 1 ? "+\(Tuning.extraTapsPerLevel) taps every round." : "+\(Tuning.extraTapsPerLevel) more taps every round (+\(Tuning.extraTapsPerLevel * level) in all)."
     }
     return Card(kind: kind, level: level, title: title, detail: detail, symbol: symbol)
 }
@@ -204,7 +198,8 @@ enum GameEvent {
     case tap(x: Double, y: Double, source: TapSource, hit: Bool)
     /// A live tap was refused because the round's tap budget is spent.
     case tapRefused(x: Double, y: Double)
-    /// `byBlast` is true when a burst popped it rather than a tap. `combo` is the combo count after this pop.
+    /// `byBlast` is true when a burst popped it rather than a tap. `combo` is the combo this pop scored at:
+    /// the count after a live pop, or for an echo pop the player's combo if its window is open, else 1.
     case orbPopped(orb: Orb, source: TapSource, points: Int, combo: Int, byBlast: Bool)
     case blast(x: Double, y: Double, radius: Double, source: TapSource)
     case orbLeaked(orb: Orb, penalty: Int)
@@ -378,6 +373,7 @@ struct GameCore {
     private var statTapsUsed: Int
     private var statLivePoints: Int = 0
     private var statEchoPoints: Int = 0
+    private var netLeft: Int = 0                 // safety-net catches left this round
 
     init(seed: UInt64, fieldHeight: Double) {
         self.seed = seed
@@ -436,9 +432,10 @@ struct GameCore {
         return max(0, comboWindow - (tick - lastPopTick))
     }
 
-    /// Reach added to an orb's radius for echo taps, including the wideEchoes card.
+    /// Reach added to an orb's radius for echo taps. No card changes it any more
+    /// (wideEchoes is now the Safety Net), so this is always the base value.
     var echoReach: Double {
-        return Tuning.echoReach + Tuning.wideEchoesPerLevel * Double(level(of: .wideEchoes))
+        return Tuning.echoReach
     }
 
     // MARK: Public actions
@@ -466,6 +463,12 @@ struct GameCore {
         guard phase == .playing else { return [] }
         var events: [GameEvent] = []
 
+        // 0. The combo lapses once its window has passed with no pop of the player's own,
+        // so `combo` is always what an echo pop would score at (never a stale count).
+        if combo > 0 && tick - lastPopTick > comboWindow {
+            combo = 0
+        }
+
         // 1. Replay echo taps recorded at this tick (rounds ascending, taps in recorded order).
         // Echoes run BEFORE this tick's spawns on purpose: a live tap recorded with tick t
         // was made after step(t-1) finished, so it saw every orb spawned up to t-1, moved
@@ -476,7 +479,7 @@ struct GameCore {
         if tick >= 0 && tick < echoSchedule.count {
             let due: [EncoreEchoTap] = echoSchedule[tick]
             if !due.isEmpty {
-                let reach: Double = Tuning.echoReach + Tuning.wideEchoesPerLevel * Double(level(of: .wideEchoes))
+                let reach: Double = Tuning.echoReach
                 for e in due {
                     resolveTap(x: e.x, y: e.y, source: TapSource.echo(round: e.round), reach: reach, events: &events)
                 }
@@ -510,17 +513,30 @@ struct GameCore {
             m += 1
         }
 
-        // 4. Leak any orb with y <= 0.
+        // 4. Orbs with y <= 0: splitter children fade away silently; the safety net
+        // (wideEchoes) catches the round's first few others as a pop by the newest
+        // echo; the rest leak.
         var i: Int = 0
         while i < orbs.count {
             if orbs[i].y <= 0 {
-                let leaked: Orb = orbs[i]
-                orbs.remove(at: i)
-                speeds.remove(at: i)
-                roundScore = max(0, roundScore - Tuning.leakPenalty)
-                combo = 0
-                statLeaks += 1
-                events.append(GameEvent.orbLeaked(orb: leaked, penalty: Tuning.leakPenalty))
+                if orbs[i].isChild {
+                    orbs.remove(at: i)
+                    speeds.remove(at: i)
+                } else if netLeft > 0 {
+                    netLeft -= 1
+                    let netSource: TapSource = round >= 2 ? TapSource.echo(round: round - 1) : TapSource.live
+                    var noImmune: [Int] = []
+                    _ = popOrb(at: i, source: netSource, byBlast: false, canSplit: false, events: &events, immune: &noImmune)
+                } else {
+                    let leaked: Orb = orbs[i]
+                    orbs.remove(at: i)
+                    speeds.remove(at: i)
+                    let penalty: Int = Tuning.leakPenalty(round: round)
+                    roundScore = max(0, roundScore - penalty)
+                    combo = 0
+                    statLeaks += 1
+                    events.append(GameEvent.orbLeaked(orb: leaked, penalty: penalty))
+                }
             } else {
                 i += 1
             }
@@ -655,6 +671,7 @@ struct GameCore {
         statTapsUsed = 0
         statLivePoints = 0
         statEchoPoints = 0
+        netLeft = Tuning.safetyNet(level: level(of: .wideEchoes))
 
         while recordings.count < round {
             recordings.append([])
@@ -740,7 +757,7 @@ struct GameCore {
 
         // Children spawned anywhere in this chain are immune to its blasts.
         var immune: [Int] = []
-        let first: Orb = popOrb(at: best, source: source, byBlast: false, events: &events, immune: &immune)
+        let first: Orb = popOrb(at: best, source: source, byBlast: false, canSplit: true, events: &events, immune: &immune)
 
         let blastLevel: Int = level(of: .blast)
         guard blastLevel > 0 else { return }
@@ -769,7 +786,7 @@ struct GameCore {
                 }
                 for t in targets {
                     if let idx = orbs.firstIndex(where: { (o: Orb) -> Bool in o.id == t.id }) {
-                        let popped: Orb = popOrb(at: idx, source: source, byBlast: true, events: &events, immune: &immune)
+                        let popped: Orb = popOrb(at: idx, source: source, byBlast: true, canSplit: true, events: &events, immune: &immune)
                         nextFrontier.append(EncorePoint(x: popped.x, y: popped.y))
                     }
                 }
@@ -779,37 +796,56 @@ struct GameCore {
         }
     }
 
-    /// Pops the orb at `index`: scores it, emits the event, then splits it when the splitter is owned.
-    private mutating func popOrb(at index: Int, source: TapSource, byBlast: Bool, events: inout [GameEvent], immune: inout [Int]) -> Orb {
+    /// Pops the orb at `index`: scores it, emits the event, then splits it when the splitter is
+    /// owned and `canSplit` is true (false for a safety-net catch at the floor).
+    private mutating func popOrb(at index: Int, source: TapSource, byBlast: Bool, canSplit: Bool,
+                                 events: inout [GameEvent], immune: inout [Int]) -> Orb {
         let orb: Orb = orbs[index]
         let parentSpeed: Double = speeds[index]
         orbs.remove(at: index)
         speeds.remove(at: index)
 
+        // Conductor rule: only the player's own pops (a tap, or a burst it set off) build
+        // the combo and keep its window open. An echo pop scores at that combo while the
+        // window is open and at x1 otherwise, and never extends it.
         let window: Int = Tuning.comboWindowTicks + Tuning.longComboPerLevel * level(of: .longCombo)
-        if tick - lastPopTick <= window {
-            combo += 1
-        } else {
-            combo = 1
+        let eventCombo: Int
+        switch source {
+        case .live:
+            if tick - lastPopTick <= window {
+                combo += 1
+            } else {
+                combo = 1
+            }
+            lastPopTick = tick
+            if combo > statBestCombo { statBestCombo = combo }
+            eventCombo = combo
+        case .echo:
+            eventCombo = (combo > 0 && tick - lastPopTick <= window) ? combo : 1
         }
-        lastPopTick = tick
-        if combo > statBestCombo { statBestCombo = combo }
+        let multiplier: Int = min(eventCombo, Tuning.comboCap)
 
         var value: Int = 1
         if orb.isGolden {
             value = level(of: .golden) >= 2 ? 8 : Tuning.goldenValue
+        } else if orb.isChild {
+            value = Tuning.splitterChildValue
+        } else if byBlast {
+            value = Tuning.burstPopValue
         }
-        let gain: Int
+        let points: Int
         switch source {
         case .live:
-            gain = 1 + 2 * level(of: .liveGain)
+            let gain: Int = Tuning.liveGain(level: level(of: .liveGain))
             statLivePops += 1
+            points = value * multiplier * gain
         case .echo:
-            gain = 1 + level(of: .echoGain)
+            // Echo Gain x(1 + 0.5 * level), in integer halves.
+            let halves: Int = Tuning.echoGainHalves(level: level(of: .echoGain))
             statEchoPops += 1
+            points = (value * multiplier * halves) / 2
         }
         statPops += 1
-        let points: Int = value * min(combo, Tuning.comboCap) * gain
         roundScore += points
         switch source {
         case .live:
@@ -817,13 +853,13 @@ struct GameCore {
         case .echo:
             statEchoPoints += points
         }
-        events.append(GameEvent.orbPopped(orb: orb, source: source, points: points, combo: combo, byBlast: byBlast))
+        events.append(GameEvent.orbPopped(orb: orb, source: source, points: points, combo: eventCombo, byBlast: byBlast))
 
         let splitLevel: Int = level(of: .splitter)
-        if splitLevel > 0 && !orb.isChild {
+        if canSplit && splitLevel > 0 && !orb.isChild {
             let n: Int = splitLevel >= 2 ? 3 : 2
             let childRadius: Double = orb.radius * 0.6
-            let childSpeed: Double = parentSpeed * 1.15
+            let childSpeed: Double = parentSpeed * Tuning.splitterChildSpeed
             let spread: Double = orb.radius * 0.9
             var c: Int = 0
             while c < n {
@@ -861,10 +897,13 @@ struct GameCore {
 func encoreCoreSelfCheck() -> [String] {
     var failures: [String] = []
 
-    if Tuning.quota(round: 1) != 4 { failures.append("quota(1) should be 4, got \(Tuning.quota(round: 1))") }
-    if Tuning.quota(round: 2) != 6 { failures.append("quota(2) should be 6, got \(Tuning.quota(round: 2))") }
-    if Tuning.quota(round: 3) != 11 { failures.append("quota(3) should be 11, got \(Tuning.quota(round: 3))") }
-    if Tuning.quota(round: 4) != 18 { failures.append("quota(4) should be 18, got \(Tuning.quota(round: 4))") }
+    if Tuning.quota(round: 1) != 3 { failures.append("quota(1) should be 3, got \(Tuning.quota(round: 1))") }
+    if Tuning.quota(round: 2) != 8 { failures.append("quota(2) should be 8, got \(Tuning.quota(round: 2))") }
+    if Tuning.quota(round: 3) != 18 { failures.append("quota(3) should be 18, got \(Tuning.quota(round: 3))") }
+    if Tuning.quota(round: 4) != 32 { failures.append("quota(4) should be 32, got \(Tuning.quota(round: 4))") }
+    if Tuning.quota(round: 11) != 780 { failures.append("quota(11) should be 780, got \(Tuning.quota(round: 11))") }
+    if Tuning.leakPenalty(round: 1) != 1 { failures.append("leakPenalty(1) should be 1, got \(Tuning.leakPenalty(round: 1))") }
+    if Tuning.leakPenalty(round: 4) != 4 { failures.append("leakPenalty(4) should be 4, got \(Tuning.leakPenalty(round: 4))") }
     if Tuning.orbCount(layer: 1) != 6 { failures.append("round 1 should have 6 orbs") }
 
     struct RunResult {
@@ -878,7 +917,7 @@ func encoreCoreSelfCheck() -> [String] {
     func runOnce() -> RunResult {
         var result = RunResult()
         var core = GameCore(seed: 0xE4C0_2E00_1234_5678, fieldHeight: 720)
-        if core.quota != 4 { result.tapCountFailures.append("core.quota in round 1 should be 4, got \(core.quota)") }
+        if core.quota != 3 { result.tapCountFailures.append("core.quota in round 1 should be 3, got \(core.quota)") }
         if core.tapsLeft != core.tapBudget { result.tapCountFailures.append("tapsLeft should start at tapBudget") }
         var tapped: [Int] = []
         var guardTicks: Int = 0
@@ -944,12 +983,12 @@ func encoreCoreSelfCheck() -> [String] {
     if a.totalScore != b.totalScore { failures.append("two identical runs produced different total scores") }
     if a.history.count < 3 { failures.append("expected 3 finished rounds, got \(a.history.count)") }
     if let first = a.history.first {
-        if first.quota != 4 { failures.append("round 1 summary quota should be 4") }
+        if first.quota != 3 { failures.append("round 1 summary quota should be 3") }
         if !first.cleared { failures.append("round 1 should be cleared by tapping every orb") }
         if first.livePops != 6 { failures.append("round 1 should have 6 live pops, got \(first.livePops)") }
     }
     if a.history.count >= 2 {
-        if a.history[1].quota != 6 { failures.append("round 2 summary quota should be 6") }
+        if a.history[1].quota != 8 { failures.append("round 2 summary quota should be 8") }
         if a.history[1].echoPops < 1 { failures.append("round 2 should have echo pops") }
     }
     if a.echoLayer1PopsInRound2 < 1 {

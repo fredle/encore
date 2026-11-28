@@ -3,6 +3,7 @@
     python run_sim.py [--n 400] [--max-rounds 30] [--field 780] [--procs N] [--out report.md]
 """
 import argparse
+import copy
 import os
 import random
 import statistics
@@ -23,11 +24,53 @@ def game_seed(i):
     return ((i + 1) * 0x9E3779B97F4A7C15 ^ 0x5EED5EED5EED) & MASK
 
 
+def play_round(core, bot):
+    """Plays the current round to its end; returns the events of the round."""
+    out = []
+    while core.phase == PLAYING:
+        tap = bot.act(core)
+        if tap is not None:
+            ev = core.live_tap(tap[0], tap[1])
+            bot.observe(ev)
+            out.extend(ev)
+        ev = core.step()
+        bot.observe(ev)
+        out.extend(ev)
+    return out
+
+
+def lookahead_pick(core, bot, offer, horizon=2):
+    """'greedy' policy: for each offered card, play the next `horizon` rounds on a copy
+    of the game (same bot, same bot randomness) and take the card with the highest
+    sum of score/quota over those rounds (a lost round ends the sum). Ties go to
+    the earlier card in the offer."""
+    best_kind = None
+    best_v = None
+    for card in offer:
+        c = copy.deepcopy(core)
+        b = copy.deepcopy(bot)
+        c.begin_next_round(card.kind)
+        b.start_round(c)
+        v = 0.0
+        for _ in range(horizon):
+            play_round(c, b)
+            s = c.history[-1]
+            v += s.score / max(1, s.quota)
+            if c.phase == GAME_OVER:
+                break
+            c.begin_next_round(None)
+            b.start_round(c)
+        if best_v is None or v > best_v:
+            best_v = v
+            best_kind = card.kind
+    return best_kind
+
+
 def play(bot_name, policy, i, field=FIELD, max_rounds=MAX_ROUNDS):
     """One full game. Returns a plain dict of per-run records."""
     seed = game_seed(i)
     core = GameCore(seed, field)
-    bot = BOTS[bot_name](seed ^ 0xB07B07B07 ^ {'careless': 1, 'average': 2, 'expert': 3}[bot_name] * 0x1234567)
+    bot = BOTS[bot_name](seed ^ 0xB07B07B07 ^ {'careless': 1, 'average': 2, 'expert': 3, 'maestro': 4}[bot_name] * 0x1234567)
     card_rng = random.Random(seed ^ 0xCA4DCA4D)
     bot.start_round(core)
     budgets = [core.tap_budget]
@@ -49,7 +92,10 @@ def play(bot_name, policy, i, field=FIELD, max_rounds=MAX_ROUNDS):
             if core.phase[1]:
                 offer = core.card_offer()
                 if offer:
-                    pick = choose_card(policy, offer, card_rng)
+                    if policy == "greedy":
+                        pick = lookahead_pick(core, bot, offer)
+                    else:
+                        pick = choose_card(policy, offer, card_rng)
                     offers.append((core.round, [c.kind for c in offer], pick))
             core.begin_next_round(pick)
             budgets.append(core.tap_budget)
@@ -196,9 +242,79 @@ def cards_section(runs, label):
             + table(rows, header))
 
 
+# Before the quota / leak / card rebalance (previous report, old rules, N = 400, random
+# cards unless noted; the old 'greedy' was a fixed priority list).
+BEFORE = {
+    "r1": "76%", "careless": "14", "average": "15", "expert": "15",
+    "a39clear": "99-100%", "a39ratio": "5.6-11.8", "near_a": "42%", "near_e": "40%",
+    "sec": "120", "gap": "2 (fixed list)", "greedy_pick": "Echo Gain 100%, Wide Echoes 0%, Splitter 0%",
+    "first_dev": "<= 1",
+}
+
+
+def before_after(results):
+    def runs(b, p="random"):
+        return results[(b, p)]
+
+    def medr(b, p="random"):
+        return med([r["reached"] for r in runs(b, p)])
+
+    def near(b):
+        sf = [r["shortfall"] for r in runs(b) if not r["capped"]]
+        return 100.0 * sum(1 for v in sf if v < .15) / len(sf) if sf else float('nan')
+
+    r1 = 100.0 * sum(1 for r in runs("careless") if r["rows"][0][1] >= r["rows"][0][2]) / len(runs("careless"))
+    clears, ratios = [], []
+    for rd in range(3, 10):
+        rs = [row for run in runs("average") for row in run["rows"] if row[0] == rd]
+        clears.append(100.0 * sum(1 for x in rs if x[1] >= x[2]) / len(rs))
+        ratios.append(med([x[1] / x[2] for x in rs]))
+    picks, devs, gaps = [], [], []
+    for b in BOTS:
+        gaps.append("%s %s" % (b, fmt(medr(b, "greedy") - medr(b))))
+        offered = {k: 0 for k in ALL_KINDS}
+        picked = {k: 0 for k in ALL_KINDS}
+        for run in runs(b, "greedy"):
+            for (_rd, kinds, pick) in run["offers"]:
+                for k in kinds:
+                    offered[k] += 1
+                picked[pick] += 1
+        rates = [100.0 * picked[k] / offered[k] for k in ALL_KINDS if offered[k]]
+        picks.append("%s %.0f-%.0f%%" % (b, min(rates), max(rates)))
+        allm = medr(b)
+        first = {}
+        for run in runs(b):
+            if run["offers"]:
+                first.setdefault(run["offers"][0][2], []).append(run["reached"])
+        devs.append("%s %s" % (b, fmt(max(abs(med(v) - allm) for v in first.values()))))
+    rows = [
+        ["careless round 1 clear", ">= 95%", BEFORE["r1"], fmt(r1, 0) + "%"],
+        ["median rounds careless", "6-9", BEFORE["careless"], fmt(medr("careless"))],
+        ["median rounds average", "11-14", BEFORE["average"], fmt(medr("average"))],
+        ["median rounds expert", ">= average + 2", BEFORE["expert"], fmt(medr("expert"))],
+        ["average r3-9 clear rate", "85-97% each", BEFORE["a39clear"], "%.0f-%.0f%%" % (min(clears), max(clears))],
+        ["average r3-9 med score/quota", "1.2-2.5", BEFORE["a39ratio"], "%.2f-%.2f" % (min(ratios), max(ratios))],
+        ["losses <15% short (avg / exp)", ">= 45%", BEFORE["near_a"] + " / " + BEFORE["near_e"],
+         "%.0f%% / %.0f%%" % (near("average"), near("expert"))],
+        ["average median run length (s)", "90-130", BEFORE["sec"], fmt(medr("average") * 8)],
+        ["greedy - random median", "<= ~1.5", BEFORE["gap"], "; ".join(gaps)],
+        ["greedy pick rate range when offered", "no 0%, no 100%", BEFORE["greedy_pick"], "; ".join(picks)],
+        ["max |first-pick median - median|", "<= ~2", BEFORE["first_dev"], "; ".join(devs)],
+    ]
+    return table(rows, ["target", "goal", "before", "after"])
+
+
 def build_report(results, n, max_rounds, checks, elapsed):
     L = []
     L.append("# Encore simulator report")
+    L.append("")
+    L.append("## Before vs after (quota table + x1.5 growth, leaks cost 10% of quota, card rebalance)")
+    L.append("'Before' = the previous report (old rules). 'After' = this run, random cards unless the row "
+             "says greedy. 'greedy' is now a look-ahead policy (plays the next 2 rounds with each offered "
+             "card on a copy of the game and keeps the best); the old fixed priority list is 'priority' in bots.py.")
+    L.append("```")
+    L.append(before_after(results))
+    L.append("```")
     L.append("")
     L.append("N = %d games per (bot, card policy); field height %g; %d configurations; max rounds %d "
              "(runs that clear that round stop and are counted as capped); %.0f s wall time."
@@ -247,7 +363,7 @@ def build_report(results, n, max_rounds, checks, elapsed):
         L.append("```")
     for bot in BOTS:
         L.append("")
-        L.append("### %s bot, greedy cards (what the priority list picks)" % bot)
+        L.append("### %s bot, greedy cards (look-ahead: best of the offered cards over the next 2 rounds)" % bot)
         L.append("```")
         L.append(cards_section(results[(bot, "greedy")], bot + "/greedy"))
         L.append("```")

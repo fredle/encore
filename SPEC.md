@@ -22,12 +22,15 @@ features.
   echo for good. A stray tap may later land on something by luck.
 - You have a limited number of **taps per round** (the new layer's size plus a
   few spare), shown as pips. This is what stops mashing and makes each tap count.
-- Pops in quick succession build a **combo** that multiplies points. An orb
-  that reaches the bottom costs points and breaks the combo.
+- Your own pops in quick succession build a **combo** that multiplies points.
+  Echo pops do not build it: they score at whatever combo you are holding at
+  that moment (x1 if you are holding none). So you conduct the choir: string
+  your limited taps through the stretch where most echoes pop. An orb that
+  reaches the bottom costs points and breaks the combo.
 - Each round has a **quota** that rises about 1.5x per round. Finish the round
   under quota and the run ends, with the shortfall shown ("12 short").
 - After every second round, pick **one of three upgrade cards** (pops that
-  explode, orbs that split, golden orbs, wider echoes, longer combos, ...).
+  explode, orbs that split, golden orbs, a safety net, longer combos, ...).
 - Game over shows score, round reached, best, and one "if only" line; one tap
   restarts in under two seconds.
 

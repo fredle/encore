@@ -68,6 +68,54 @@ def double_bit_pattern(d):
     return struct.unpack('<Q', struct.pack('<d', d))[0]
 
 
+# ---------------------------------------------------------------- Tuning parameters
+#
+# Module-level so tune.py can try variants (set them before creating a GameCore,
+# in every worker process). Defaults are the values shipped in Tuning.swift.
+
+# Quota: QUOTA_TABLE[r-1] for rounds 1..len(QUOTA_TABLE); after that each round is
+# ceil(previous * QUOTA_GROWTH_NUM / QUOTA_GROWTH_DEN), integer maths only.
+QUOTA_TABLE = (3, 8, 18, 32, 55, 85, 130, 200, 320, 520)
+QUOTA_GROWTH_NUM = 150
+QUOTA_GROWTH_DEN = 100
+QUOTA_CAP = 1_000_000_000_000_000
+
+# Leak: max(LEAK_MIN, ceil(quota * LEAK_PERCENT / 100)), integer maths only.
+LEAK_PERCENT = 10
+LEAK_MIN = 1
+
+# Safety Net (CardKind wideEchoes): the first SAFETY_NET_PER_LEVEL * level orbs that
+# would leak in a round are caught and popped by the newest echo instead.
+SAFETY_NET_PER_LEVEL = 4
+
+# Splitter children: points each (before combo and gain) and speed relative to the parent.
+SPLITTER_CHILD_VALUE = 2
+SPLITTER_CHILD_SPEED = 1.0
+# Children that reach the bottom fade away (no leak, no penalty, no combo break, no event).
+SPLITTER_CHILDREN_FADE = True
+# Live Gain: your own pops score x(1 + LIVE_GAIN_PER_LEVEL * level).
+LIVE_GAIN_PER_LEVEL = 1
+# Extra Taps: + this many taps per round per level.
+EXTRA_TAPS_PER_LEVEL = 3
+# Blast: an orb popped by a burst (not by the tap itself) is worth this many points.
+BURST_POP_VALUE = 2
+
+
+def _quota_rule(round):
+    r = max(1, round)
+    n = len(QUOTA_TABLE)
+    if r <= n:
+        return QUOTA_TABLE[r - 1]
+    q = QUOTA_TABLE[n - 1]
+    k = n
+    while k < r:
+        q = (q * QUOTA_GROWTH_NUM + QUOTA_GROWTH_DEN - 1) // QUOTA_GROWTH_DEN
+        if q > QUOTA_CAP:
+            q = QUOTA_CAP
+        k += 1
+    return q
+
+
 # ---------------------------------------------------------------- Tuning
 
 class Tuning:
@@ -96,26 +144,30 @@ class Tuning:
 
     live_reach = 14.0
     echo_reach = 14.0
-    wide_echoes_per_level = 6.0
 
     @staticmethod
     def tap_budget(round, extra_taps_level):
-        return Tuning.orb_count(round) + 3 + 2 * max(0, extra_taps_level)
+        return Tuning.orb_count(round) + 3 + EXTRA_TAPS_PER_LEVEL * max(0, extra_taps_level)
 
     combo_window_ticks = 18
-    long_combo_per_level = 9
+    long_combo_per_level = 6
     combo_cap = 10
     golden_value = 5
-    leak_penalty = 2
+
+    @staticmethod
+    def leak_penalty(round):
+        q = Tuning.quota(round)
+        return max(LEAK_MIN, (q * LEAK_PERCENT + 99) // 100)
 
     @staticmethod
     def quota(round):
-        r = max(1, round)
-        raw = 3.5 * math.pow(1.7, float(r - 1))
-        capped = min(raw, 1.0e15)
-        return int(math.ceil(capped))
+        return _quota_rule(round)
 
-    blast_base_radius = 34.0
+    @staticmethod
+    def safety_net(level):
+        return SAFETY_NET_PER_LEVEL * max(0, level)
+
+    blast_base_radius = 40.0
     blast_per_level = 22.0
 
     @staticmethod
@@ -164,6 +216,14 @@ class Card:
     symbol: str
 
 
+def echo_gain_text(level):
+    """Echo Gain multiplier (2 + level) / 2 as text: 1.5, 2, 2.5 (port of Tuning.echoGainText)."""
+    halves = 2 + max(0, level)
+    if halves % 2 == 0:
+        return "%d" % (halves // 2)
+    return "%d.5" % (halves // 2)
+
+
 def make_card(kind, level):
     if kind == BLAST:
         title, symbol = "Blast", "burst.fill"
@@ -172,38 +232,33 @@ def make_card(kind, level):
         title, symbol = "Aftershock", "sparkles"
         detail = "Orbs popped by a burst burst too." if level <= 1 else "Burst chains go one more step."
     elif kind == WIDE_ECHOES:
-        title, symbol = "Wide Echoes", "circle.grid.cross.fill"
-        detail = ("Echo taps reach further, so echoes miss less." if level <= 1
-                  else "Echo taps reach even further, so echoes miss even less.")
+        title, symbol = "Safety Net", "shield.lefthalf.filled"
+        detail = ("The first %d orbs to reach the bottom each round are caught and popped."
+                  % Tuning.safety_net(level))
     elif kind == SPLITTER:
         title, symbol = "Splitter", "arrow.triangle.branch"
-        detail = ("Popped orbs split into 2 small orbs - more to pop, more points." if level <= 1
-                  else "Popped orbs split into 3 small orbs.")
+        detail = ("Popped orbs split into 2 small orbs worth %d points each." % SPLITTER_CHILD_VALUE
+                  if level <= 1 else "Popped orbs split into 3 small orbs.")
     elif kind == LONG_COMBO:
         title, symbol = "Long Combo", "timer"
         if level <= 1:
-            detail = "Combos last 50% longer between pops."
+            detail = "Combos last a third longer between pops."
         elif level == 2:
-            detail = "Combos last twice as long between pops."
+            detail = "Combos last two thirds longer between pops."
         else:
-            detail = "Combos last 2.5x as long between pops."
+            detail = "Combos last twice as long between pops."
     elif kind == GOLDEN:
         title, symbol = "Golden", "star.fill"
         detail = "1 in 7 orbs turns gold, worth 5 points." if level <= 1 else "Gold orbs are worth 8 points."
     elif kind == ECHO_GAIN:
         title, symbol = "Echo Gain", "waveform"
-        if level <= 1:
-            detail = "Every echo pop scores double."
-        elif level == 2:
-            detail = "Every echo pop scores triple."
-        else:
-            detail = "Every echo pop scores x%d." % (1 + level)
+        detail = "Every echo pop scores x%s." % echo_gain_text(level)
     elif kind == LIVE_GAIN:
         title, symbol = "Live Gain", "hand.tap.fill"
-        detail = "Your own pops score x%d." % (1 + 2 * level)
+        detail = "Your own pops score x%d." % (1 + LIVE_GAIN_PER_LEVEL * level)
     else:  # EXTRA_TAPS
         title, symbol = "Extra Taps", "plus.circle.fill"
-        detail = "+2 taps every round." if level <= 1 else "+2 more taps every round (+%d in all)." % (2 * level)
+        detail = ("+%d taps every round." % EXTRA_TAPS_PER_LEVEL) if level <= 1 else "+%d more taps every round (+%d in all)." % (EXTRA_TAPS_PER_LEVEL, EXTRA_TAPS_PER_LEVEL * level)
     return Card(kind, level, title, detail, symbol)
 
 
@@ -364,6 +419,7 @@ class GameCore:
         self.stat_taps_used = 0
         self.stat_live_points = 0
         self.stat_echo_points = 0
+        self.net_left = 0
         self._set_up_round()
 
     # -- computed properties
@@ -394,7 +450,7 @@ class GameCore:
 
     @property
     def echo_reach(self):
-        return Tuning.echo_reach + Tuning.wide_echoes_per_level * float(self.level(WIDE_ECHOES))
+        return Tuning.echo_reach
 
     # -- public actions
     def live_tap(self, x, y):
@@ -416,11 +472,15 @@ class GameCore:
             return []
         events = []
 
+        # 0. the combo lapses once its window has passed with no pop of the player's own
+        if self.combo > 0 and self.tick - self.last_pop_tick > self.combo_window:
+            self.combo = 0
+
         # 1. echo taps recorded at this tick (before this tick's spawns)
         if 0 <= self.tick < len(self.echo_schedule):
             due = self.echo_schedule[self.tick]
             if due:
-                reach = Tuning.echo_reach + Tuning.wide_echoes_per_level * float(self.level(WIDE_ECHOES))
+                reach = Tuning.echo_reach
                 for (er, ex, ey) in due:
                     self._resolve_tap(ex, ey, ('echo', er), reach, events)
 
@@ -441,17 +501,27 @@ class GameCore:
         for m in range(len(orbs)):
             orbs[m].y -= speeds[m]
 
-        # 4. leaks
+        # 4. leaks (the safety net catches the first few of the round)
         i = 0
         while i < len(self.orbs):
             if self.orbs[i].y <= 0:
-                leaked = self.orbs[i]
-                del self.orbs[i]
-                del self.speeds[i]
-                self.round_score = max(0, self.round_score - Tuning.leak_penalty)
-                self.combo = 0
-                self.stat_leaks += 1
-                events.append(('orbLeaked', leaked.snap(), Tuning.leak_penalty))
+                if self.orbs[i].is_child and SPLITTER_CHILDREN_FADE:
+                    # splitter children fade out at the floor: no penalty, no combo break, no event
+                    del self.orbs[i]
+                    del self.speeds[i]
+                elif self.net_left > 0:
+                    self.net_left -= 1
+                    source = ('echo', self.round - 1) if self.round >= 2 else LIVE
+                    self._pop_orb(i, source, False, events, [], False)
+                else:
+                    leaked = self.orbs[i]
+                    del self.orbs[i]
+                    del self.speeds[i]
+                    penalty = Tuning.leak_penalty(self.round)
+                    self.round_score = max(0, self.round_score - penalty)
+                    self.combo = 0
+                    self.stat_leaks += 1
+                    events.append(('orbLeaked', leaked.snap(), penalty))
             else:
                 i += 1
 
@@ -552,6 +622,7 @@ class GameCore:
         self.stat_taps_used = 0
         self.stat_live_points = 0
         self.stat_echo_points = 0
+        self.net_left = Tuning.safety_net(self.level(WIDE_ECHOES))
 
         while len(self.recordings) < self.round:
             self.recordings.append([])
@@ -647,44 +718,57 @@ class GameCore:
             frontier = next_frontier
             gen += 1
 
-    def _pop_orb(self, index, source, by_blast, events, immune):
+    def _pop_orb(self, index, source, by_blast, events, immune, can_split=True):
         orb = self.orbs[index]
         parent_speed = self.speeds[index]
         del self.orbs[index]
         del self.speeds[index]
 
+        # Conductor rule: only the player's own pops build the combo and keep its window
+        # open; an echo pop scores at that combo while the window is open, else at x1.
         window = Tuning.combo_window_ticks + Tuning.long_combo_per_level * self.level(LONG_COMBO)
-        if self.tick - self.last_pop_tick <= window:
-            self.combo += 1
+        if source == LIVE:
+            if self.tick - self.last_pop_tick <= window:
+                self.combo += 1
+            else:
+                self.combo = 1
+            self.last_pop_tick = self.tick
+            if self.combo > self.stat_best_combo:
+                self.stat_best_combo = self.combo
+            event_combo = self.combo
         else:
-            self.combo = 1
-        self.last_pop_tick = self.tick
-        if self.combo > self.stat_best_combo:
-            self.stat_best_combo = self.combo
+            event_combo = self.combo if (self.combo > 0 and self.tick - self.last_pop_tick <= window) else 1
+        multiplier = min(event_combo, Tuning.combo_cap)
 
         value = 1
         if orb.is_golden:
             value = 8 if self.level(GOLDEN) >= 2 else Tuning.golden_value
+        elif orb.is_child:
+            value = SPLITTER_CHILD_VALUE
+        elif by_blast:
+            value = BURST_POP_VALUE
         if source == LIVE:
-            gain = 1 + 2 * self.level(LIVE_GAIN)
+            gain = 1 + LIVE_GAIN_PER_LEVEL * self.level(LIVE_GAIN)
             self.stat_live_pops += 1
+            points = value * multiplier * gain
         else:
-            gain = 1 + self.level(ECHO_GAIN)
+            # Echo Gain: x(1 + 0.5 * level), in integer halves
+            halves = 2 + self.level(ECHO_GAIN)
             self.stat_echo_pops += 1
+            points = (value * multiplier * halves) // 2
         self.stat_pops += 1
-        points = value * min(self.combo, Tuning.combo_cap) * gain
         self.round_score += points
         if source == LIVE:
             self.stat_live_points += points
         else:
             self.stat_echo_points += points
-        events.append(('orbPopped', orb.snap(), source, points, self.combo, by_blast))
+        events.append(('orbPopped', orb.snap(), source, points, event_combo, by_blast))
 
         split_level = self.level(SPLITTER)
-        if split_level > 0 and not orb.is_child:
+        if can_split and split_level > 0 and not orb.is_child:
             n = 3 if split_level >= 2 else 2
             child_radius = orb.radius * 0.6
-            child_speed = parent_speed * 1.15
+            child_speed = parent_speed * SPLITTER_CHILD_SPEED
             spread = orb.radius * 0.9
             for c in range(n):
                 fraction = float(c) / float(n - 1) if n > 1 else 0.5
@@ -704,22 +788,28 @@ class GameCore:
 
 def self_check():
     failures = []
-    if Tuning.quota(1) != 4:
-        failures.append("quota(1) should be 4, got %d" % Tuning.quota(1))
-    if Tuning.quota(2) != 6:
-        failures.append("quota(2) should be 6, got %d" % Tuning.quota(2))
-    if Tuning.quota(3) != 11:
-        failures.append("quota(3) should be 11, got %d" % Tuning.quota(3))
-    if Tuning.quota(4) != 18:
-        failures.append("quota(4) should be 18, got %d" % Tuning.quota(4))
+    if Tuning.quota(1) != 3:
+        failures.append("quota(1) should be 3, got %d" % Tuning.quota(1))
+    if Tuning.quota(2) != 8:
+        failures.append("quota(2) should be 8, got %d" % Tuning.quota(2))
+    if Tuning.quota(3) != 18:
+        failures.append("quota(3) should be 18, got %d" % Tuning.quota(3))
+    if Tuning.quota(4) != 32:
+        failures.append("quota(4) should be 32, got %d" % Tuning.quota(4))
+    if Tuning.quota(11) != 780:
+        failures.append("quota(11) should be 780, got %d" % Tuning.quota(11))
+    if Tuning.leak_penalty(1) != 1:
+        failures.append("leakPenalty(1) should be 1, got %d" % Tuning.leak_penalty(1))
+    if Tuning.leak_penalty(4) != 4:
+        failures.append("leakPenalty(4) should be 4, got %d" % Tuning.leak_penalty(4))
     if Tuning.orb_count(1) != 6:
         failures.append("round 1 should have 6 orbs")
 
     def run_once():
         res = {'trace': [], 'history': [], 'total': 0, 'echo_l1': 0, 'tapfail': []}
         core = GameCore(0xE4C02E0012345678, 720.0)
-        if core.quota != 4:
-            res['tapfail'].append("core.quota in round 1 should be 4, got %d" % core.quota)
+        if core.quota != 3:
+            res['tapfail'].append("core.quota in round 1 should be 3, got %d" % core.quota)
         if core.taps_left != core.tap_budget:
             res['tapfail'].append("tapsLeft should start at tapBudget")
         tapped = []
@@ -790,15 +880,15 @@ def self_check():
         failures.append("expected 3 finished rounds, got %d" % len(a['history']))
     if a['history']:
         first = a['history'][0]
-        if first.quota != 4:
-            failures.append("round 1 summary quota should be 4")
+        if first.quota != 3:
+            failures.append("round 1 summary quota should be 3")
         if not first.cleared:
             failures.append("round 1 should be cleared by tapping every orb")
         if first.live_pops != 6:
             failures.append("round 1 should have 6 live pops, got %d" % first.live_pops)
     if len(a['history']) >= 2:
-        if a['history'][1].quota != 6:
-            failures.append("round 2 summary quota should be 6")
+        if a['history'][1].quota != 8:
+            failures.append("round 2 summary quota should be 8")
         if a['history'][1].echo_pops < 1:
             failures.append("round 2 should have echo pops")
     if a['echo_l1'] < 1:

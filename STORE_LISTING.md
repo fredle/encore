@@ -30,7 +30,7 @@ Every orb has its own note, so the echoes build a tune out of your own taps. Lat
 
 How a round works
 
-- Pop orbs quickly to build a combo. The combo multiplies your points.
+- Pop orbs quickly to build a combo. The combo multiplies your points, and your echoes score at it too, so time your taps for when the most echoes are popping.
 - You have a limited number of taps per round, so every tap counts.
 - Each round has a quota that rises from round to round. Finish a round below its quota and the run ends.
 - After every second round, pick one of three upgrade cards. Cards change how the game plays, for example by bursting orbs nearby or by splitting a falling orb in two.

@@ -57,21 +57,35 @@ enum Tuning {
 
     // Taps
     static let liveReach: Double = 14                // added to orb radius for live taps
-    static let echoReach: Double = 14                // base, before the wideEchoes card
-    static let wideEchoesPerLevel: Double = 6
-    static func tapBudget(round: Int, extraTapsLevel: Int) -> Int   // orbCount(layer: round) + 3 + 2 * level
+    static let echoReach: Double = 14                // added to orb radius for echo taps (no card changes it)
+    static func tapBudget(round: Int, extraTapsLevel: Int) -> Int   // orbCount(layer: round) + 3 + extraTapsPerLevel * level
 
     // Scoring
     static let comboWindowTicks = 18
-    static let longComboPerLevel = 9
+    static let longComboPerLevel = 6
     static let comboCap = 10
     static let goldenValue = 5                       // level 2 of the card makes this 8
-    static let leakPenalty = 2
-    static func quota(round: Int) -> Int             // ceil(3.5 * 1.7^(round-1))
+    static let leakPercent = 10
+    static let leakPenaltyMin = 1
+    static func leakPenalty(round: Int) -> Int       // max(leakPenaltyMin, ceil(quota * leakPercent / 100)), integer maths
+    static let quotaTable: [Int]                     // [3, 8, 18, 32, 55, 85, 130, 200, 320, 520]
+    static let quotaGrowthNum = 150
+    static let quotaGrowthDen = 100
+    static let quotaCap = 1_000_000_000_000_000
+    static func quota(round: Int) -> Int             // quotaTable for rounds 1...10, then ceil(previous * 150 / 100), integer maths
 
     // Cards
-    static let blastBaseRadius: Double = 34
+    static let blastBaseRadius: Double = 40
     static let blastPerLevel: Double = 22
+    static func echoGainHalves(level: Int) -> Int    // 2 + level: echo pops score x(1 + 0.5 * level)
+    static func echoGainText(level: Int) -> String   // "1.5", "2", "2.5"
+    static let safetyNetPerLevel = 4
+    static let liveGainPerLevel = 1                  // liveGain(level:) = 1 + liveGainPerLevel * level
+    static let extraTapsPerLevel = 3
+    static let burstPopValue = 2                     // value of an orb popped by a burst rather than the tap itself
+    static func safetyNet(level: Int) -> Int         // safetyNetPerLevel * level
+    static let splitterChildValue = 2
+    static let splitterChildSpeed: Double = 1.0
     static func maxLevel(_ kind: CardKind) -> Int
     static let cardEveryRounds = 2                   // offer after rounds 2, 4, 6, ...
 }
@@ -95,13 +109,13 @@ struct SeededRNG {
 enum CardKind: String, CaseIterable, Hashable {
     case blast        // an orb popped by a tap bursts and pops orbs near it
     case aftershock   // orbs popped by a burst also burst (one more chain step per level); only offered once blast is owned
-    case wideEchoes   // echo taps reach further
-    case splitter     // a popped falling orb splits into 2 small orbs (3 at level 2)
+    case wideEchoes   // shown as "Safety Net": the first 2 * level orbs that would leak each round are caught
+    case splitter     // a popped falling orb splits into 2 small orbs (3 at level 2), worth 2 points each
     case longCombo    // combo window lasts longer
     case golden       // about one orb in seven is golden and worth more
-    case echoGain     // echo pops score x(1 + level)
-    case liveGain     // your own pops score x(1 + 2 * level)
-    case extraTaps    // +2 taps per round per level
+    case echoGain     // echo pops score x(1 + 0.5 * level)
+    case liveGain     // your own pops score x(1 + liveGainPerLevel * level)
+    case extraTaps    // +extraTapsPerLevel taps per round per level
 }
 
 struct Card: Identifiable, Equatable {
@@ -232,12 +246,19 @@ struct GameCore {
    `orb.radius + reach`; one tap pops at most one orb directly. Live taps are
    recorded as `(tick, x, y)` for this round whether they hit or not, and cost
    one of `tapsLeft`. Echo taps are free and are never re-recorded.
-6. **Popping** an orb: remove it; combo becomes `combo + 1` if the previous pop
-   was within the combo window (`comboWindowTicks + longComboPerLevel * level`)
-   else 1; `points = value * min(combo, comboCap) * gain` where value is 1
-   (golden: `goldenValue`, or 8 at golden level 2), gain is `1 + level(echoGain)`
-   for echo sources and `1 + 2 * level(liveGain)` for live. A blast-popped orb
-   uses the source of the tap that started the chain. Add points to roundScore.
+6. **Popping** an orb: remove it. Conductor rule: only LIVE pops (a tap, or a
+   burst it set off) change the combo. On a live pop, combo becomes `combo + 1`
+   if the previous live pop was within the combo window (`comboWindowTicks +
+   longComboPerLevel * level`) else 1, and `m = min(combo, comboCap)`. An echo
+   pop leaves the combo and its window untouched and uses `m = min(combo,
+   comboCap)` if the window is still open, else `m = 1`. `step()` first sets
+   combo to 0 once the window has passed, so `combo` is never stale. value is 1
+   (golden: `goldenValue`, or 8 at golden level 2; splitter child:
+   `splitterChildValue`; any other orb popped by a burst: `burstPopValue`).
+   Live: `points = value * m * liveGain(level(liveGain))`. Echo: `points =
+   value * m * echoGainHalves(level(echoGain)) / 2` with integer division (x1, x1.5, x2, x2.5). A blast-popped orb uses the
+   source of the tap that started the chain. Add points to roundScore. The
+   `combo` in `.orbPopped` is the combo the pop scored at (before the cap).
 7. **Blast** (card owned): an orb popped directly by a tap emits `.blast` at
    its centre with radius `blastBaseRadius + blastPerLevel * (level - 1)` and
    pops every orb whose centre is within `radius + orb.radius`, nearest first,
@@ -246,10 +267,17 @@ struct GameCore {
 8. **Splitter** (card owned): a non-child orb that is popped (by tap or blast)
    spawns children (2, or 3 at level 2) after the pop is scored: radius 0.6x,
    same y, x offset evenly within +/- 0.9 radius (clamped to the field),
-   falling 1.15x as fast, emitted as `.orbSpawned`. Children do not split and
-   are not popped by the blast that created them.
-9. **Leak**: remove the orb, subtract `leakPenalty` from roundScore (floor 0),
-   set combo to 0, emit `.orbLeaked`.
+   falling `splitterChildSpeed` (1.0) times as fast as the parent, emitted as
+   `.orbSpawned`. Children do not split and are not popped by the blast that
+   created them. A child that reaches y <= 0 is removed silently: no penalty,
+   no combo break, no event.
+9. **Leak** (a non-child orb at y <= 0, in array order): if the safety net
+   (`wideEchoes`) still has catches left this round (`safetyNet(level)` per
+   round, reset at round start), use one: pop the orb as a normal pop (rule 6)
+   with source `.echo(round: round - 1)` (`.live` in round 1), `byBlast:
+   false`, no blast, no split, emitting `.orbPopped`. Otherwise remove it,
+   subtract `leakPenalty(round:)` from roundScore (floor 0), set combo to 0,
+   emit `.orbLeaked` with that penalty.
 10. **Round end**: cleared when `roundScore >= quota`. `offersCard` is true
     when `round % cardEveryRounds == 0` and at least one card is below max
     level. `cardOffer()` draws three distinct eligible kinds (fewer if fewer

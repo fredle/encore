@@ -353,7 +353,7 @@ final class GameModel: ObservableObject {
         v.echoCount = core.echoCount
         v.echoBlink = echoBlink
         v.powers = ownedPowers
-        v.extraTaps = 2 * core.level(of: .extraTaps)
+        v.extraTaps = Tuning.extraTapsPerLevel * core.level(of: .extraTaps)
         if shownCombo >= 3 && core.level(of: .longCombo) > 0 {
             let window = max(1, core.comboWindow)
             v.comboFill = min(24, max(0, (core.comboTicksLeft * 24) / window))
@@ -621,11 +621,11 @@ final class GameModel: ObservableObject {
         case .aftershock: text = "That chain was your Aftershock power-up."
         case .splitter: text = "Those small orbs came from your Splitter power-up."
         case .golden: text = "That gold orb is your Golden power-up - worth 5."
-        case .liveGain: text = "Your Live Gain power-up just tripled that pop."
-        case .echoGain: text = "Your Echo Gain power-up just doubled that echo pop."
-        case .wideEchoes: text = "Your Wide Echoes power-up lets echoes reach further."
+        case .liveGain: text = "Your Live Gain power-up just doubled that pop."
+        case .echoGain: text = "Your Echo Gain power-up just boosted that echo pop."
+        case .wideEchoes: text = "Your Safety Net caught that orb before it leaked."
         case .longCombo: text = "Your Long Combo power-up keeps that combo alive longer."
-        case .extraTaps: text = "Your Extra Taps power-up: 2 more taps this round (the gold pips)."
+        case .extraTaps: text = "Your Extra Taps power-up: \(Tuning.extraTapsPerLevel) more taps this round (the gold pips)."
         }
         hintSerial += 1
         hintQueue.insert(EncoreHintMessage(text: text, anchor: .top, seconds: 3.0, serial: hintSerial, hint: nil), at: 0)
@@ -815,8 +815,8 @@ final class GameModel: ObservableObject {
             return "Tip: pop the bright new orbs first; your echoes handle the old ones."
         }
         if unused >= 3 {
-            return "Tip: you had \(unused) taps left - use spare taps on orbs your echoes miss."
+            return "Tip: you had \(unused) taps left - spend them to keep your combo going while your echoes are busy."
         }
-        return "Tip: pop orbs close together in time to build a combo."
+        return "Tip: your echoes score at your combo. Keep your own pops close together when lots of echoes are popping."
     }
 }

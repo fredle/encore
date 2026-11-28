@@ -6,9 +6,10 @@ players, so difficulty and power-up balance can be measured instead of guessed.
 | File | What it is |
 |---|---|
 | `core.py` | Port of `Tuning`, `SeededRNG`, `GameCore`, cards, plus `self_check()` (port of `encoreCoreSelfCheck`) and `determinism_test()`. `python core.py` runs all checks. |
-| `bots.py` | `careless`, `average`, `expert` bots and the card policies `first`, `random`, `greedy`. |
-| `run_sim.py` | Runs N games per (bot, policy) in parallel (multiprocessing), writes `report.md`. |
-| `what_if.py` | Optional: monkeypatches `Tuning` in memory (never touches game files) to try tuning variants. |
+| `bots.py` | `careless`, `average`, `expert` and `maestro` bots (`maestro` plays for the conductor rule: it spends every tap and strings them just in time through the stretch of the round where most echo taps land) and the card policies `first`, `random`, `none`, `only:<kind>`, `priority` (the old fixed list). |
+| `run_sim.py` | Runs N games per (bot, policy) in parallel (multiprocessing), writes `report.md`. Policy `greedy` is a look-ahead (`lookahead_pick`): it plays the next 2 rounds once per offered card on a copy of the game and keeps the card with the best sum of score/quota. |
+| `tune.py` | Tuning experiments: `trace` (play with quota 0, record points and leaks per round), `fit` (replay traces exactly under many quota/leak rules), `cards` (each card alone against no cards), `full` (real games, compact metrics). |
+| `what_if.py` | Optional: a few variants of `core.py`'s module-level parameters, single process. |
 | `report.md` | Output of the last full run. |
 
 ## Run
@@ -16,7 +17,23 @@ players, so difficulty and power-up balance can be measured instead of guessed.
     python core.py                      # splitmix64 vector + self_check + determinism test
     python run_sim.py                   # N=400 per configuration, ~90 s on 12 cores
     python run_sim.py --n 100 --procs 4 # smaller / fewer processes
-    python what_if.py 60                # tuning variants, 60 games per bot, single process (~1.5 min)
+    python what_if.py 60                # tuning variants, 60 games per bot, single process
+    python tune.py trace --n 400 --out tr.pkl     # ~2-4 min on 12 cores
+    python tune.py fit tr.pkl --per --cards       # candidates are listed in tune.py (CANDIDATES)
+    python tune.py full --n 300 [--set LEAK_PERCENT=12]
+
+## Tuning parameters
+
+`core.py` keeps every number the rebalance introduced as a module-level parameter, with the
+shipped value as default (same names as `Tuning.swift`, upper-case):
+`QUOTA_TABLE`, `QUOTA_GROWTH_NUM/DEN`, `LEAK_PERCENT`, `LEAK_MIN`, `SAFETY_NET_PER_LEVEL`,
+`SPLITTER_CHILD_VALUE`, `SPLITTER_CHILD_SPEED`, `SPLITTER_CHILDREN_FADE` (always on in Swift).
+Quota and leak penalty use integer maths only (no `pow`), so Python and Swift agree exactly.
+
+Bots: the average and expert bots treat splitter children as a bonus and tap one only when
+they have more taps left than the orbs they still mean to tap (`Bot.child_ok`); before this they
+spent their spare taps on children and let the new layer leak. The careless bot still taps
+anything. Without the Splitter card the bots behave exactly as before.
 
 Field height is 780. The same game seeds are used for every configuration. A run stops (and is
 marked "capped") if it clears `--max-rounds` (default 30); no run came near that.
@@ -41,8 +58,6 @@ and category preference, seeded slot swap), `begin_next_round` validation agains
 `restart_round`.
 
 Not verified against a real Swift run (no Swift toolchain here), so treat as "believed identical":
-- `pow(1.7, n)` comes from the Windows C library, Swift's from Apple's libm; a 1-ulp difference
-  could only matter if 3.5*1.7^n sat exactly on an integer (it does not for any round used).
 - Python `list.sort` with a key replaces Swift's closure sort; the keys are total orders
   (`spawnTick, layer, id` and `dist, id`), so results are identical.
 - Event payloads are tuples/snapshots instead of Swift value types; not byte-compatible traces.
