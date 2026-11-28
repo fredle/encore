@@ -94,41 +94,90 @@ fileprivate func encoreMakeCard(kind: CardKind, level: Int) -> Card {
     case .blast:
         title = "Blast"
         symbol = "burst.fill"
-        detail = level <= 1 ? "Orbs you tap burst and pop anything close." : "Bursts reach further."
+        detail = level <= 1 ? "Any orb you or an echo taps bursts and pops orbs touching it." : "Bursts reach further."
     case .aftershock:
         title = "Aftershock"
         symbol = "sparkles"
-        detail = level <= 1 ? "Orbs popped by a burst burst too." : "Bursts chain one step further."
+        detail = level <= 1 ? "Orbs popped by a burst burst too." : "Burst chains go one more step."
     case .wideEchoes:
         title = "Wide Echoes"
         symbol = "circle.grid.cross.fill"
-        detail = level <= 1 ? "Your echoes' taps reach further." : "Echo taps reach further still."
+        detail = level <= 1 ? "Echo taps reach further, so echoes miss less." : "Echo taps reach even further, so echoes miss even less."
     case .splitter:
         title = "Splitter"
         symbol = "arrow.triangle.branch"
-        detail = level <= 1 ? "Popped orbs split into two small orbs." : "Popped orbs split into three small orbs."
+        detail = level <= 1 ? "Popped orbs split into 2 small orbs - more to pop, more points." : "Popped orbs split into 3 small orbs."
     case .longCombo:
         title = "Long Combo"
         symbol = "timer"
-        detail = level <= 1 ? "Combos stay alive longer between pops." : "Combos stay alive even longer."
+        if level <= 1 {
+            detail = "Combos last 50% longer between pops."
+        } else if level == 2 {
+            detail = "Combos last twice as long between pops."
+        } else {
+            detail = "Combos last 2.5x as long between pops."
+        }
     case .golden:
         title = "Golden"
         symbol = "star.fill"
-        detail = level <= 1 ? "About one orb in seven turns gold and scores 5." : "Golden orbs score 8."
+        detail = level <= 1 ? "1 in 7 orbs turns gold, worth 5 points." : "Gold orbs are worth 8 points."
     case .echoGain:
         title = "Echo Gain"
         symbol = "waveform"
-        detail = "Echo pops score \(1 + level)x points."
+        if level <= 1 {
+            detail = "Every echo pop scores double."
+        } else if level == 2 {
+            detail = "Every echo pop scores triple."
+        } else {
+            detail = "Every echo pop scores x\(1 + level)."
+        }
     case .liveGain:
         title = "Live Gain"
         symbol = "hand.tap.fill"
-        detail = "Your own pops score \(1 + 2 * level)x points."
+        detail = "Your own pops score x\(1 + 2 * level)."
     case .extraTaps:
         title = "Extra Taps"
         symbol = "plus.circle.fill"
-        detail = "Get 2 more taps every round."
+        detail = level <= 1 ? "+2 taps every round." : "+2 more taps every round (+\(2 * level) in all)."
     }
     return Card(kind: kind, level: level, title: title, detail: detail, symbol: symbol)
+}
+
+/// What a card changes, so an offer can show three different kinds of power.
+enum EncoreCardCategory: Int, Equatable {
+    case yourTaps
+    case echoes
+    case orbs
+    case chain
+    case combo
+
+    /// Short tag shown on the card face.
+    var tag: String {
+        switch self {
+        case .yourTaps: return "YOUR TAPS"
+        case .echoes: return "ECHOES"
+        case .orbs: return "ORBS"
+        case .chain: return "CHAIN"
+        case .combo: return "COMBO"
+        }
+    }
+}
+
+extension CardKind {
+    /// The card's SF Symbol (same as on its card face).
+    var symbolName: String {
+        return encoreMakeCard(kind: self, level: 1).symbol
+    }
+
+    var category: EncoreCardCategory {
+        switch self {
+        case .liveGain, .extraTaps: return .yourTaps
+        case .wideEchoes, .echoGain: return .echoes
+        case .splitter, .golden: return .orbs
+        case .blast, .aftershock: return .chain
+        case .longCombo: return .combo
+        }
+    }
 }
 
 // MARK: - Orbs, events, phases
@@ -178,6 +227,10 @@ struct RoundSummary: Equatable {
     let leaks: Int
     let bestCombo: Int
     let tapsUsed: Int
+    /// Points your own taps (and their bursts) scored this round, before leak penalties.
+    let livePoints: Int
+    /// Points the echoes (and their bursts) scored this round, before leak penalties.
+    let echoPoints: Int
     var cleared: Bool { score >= quota }
     var shortfall: Int { max(0, quota - score) }
 }
@@ -323,6 +376,8 @@ struct GameCore {
     private var statLeaks: Int
     private var statBestCombo: Int
     private var statTapsUsed: Int
+    private var statLivePoints: Int = 0
+    private var statEchoPoints: Int = 0
 
     init(seed: UInt64, fieldHeight: Double) {
         self.seed = seed
@@ -368,6 +423,22 @@ struct GameCore {
 
     func level(of kind: CardKind) -> Int {
         return levels[encoreSlot(kind)]
+    }
+
+    /// Ticks a combo survives between pops, including the longCombo card.
+    var comboWindow: Int {
+        return Tuning.comboWindowTicks + Tuning.longComboPerLevel * level(of: .longCombo)
+    }
+
+    /// Ticks left before the current combo breaks; 0 when there is no combo.
+    var comboTicksLeft: Int {
+        guard combo > 0 else { return 0 }
+        return max(0, comboWindow - (tick - lastPopTick))
+    }
+
+    /// Reach added to an orb's radius for echo taps, including the wideEchoes card.
+    var echoReach: Double {
+        return Tuning.echoReach + Tuning.wideEchoesPerLevel * Double(level(of: .wideEchoes))
     }
 
     // MARK: Public actions
@@ -469,11 +540,50 @@ struct GameCore {
         guard phase == .roundCleared(offersCard: true) else { return [] }
         var pool: [CardKind] = eligibleKinds()
         var rng = SeededRNG(seed: encoreMix(seed ^ 0xCA2D_0FFE_2000_0001, UInt64(truncatingIfNeeded: round)))
+        var kinds: [CardKind] = []
+        var usedCategories: [EncoreCardCategory] = []
+
+        // The first offer of a run always shows Blast, the most visible power.
+        var ownsAny: Bool = false
+        for lv in levels where lv > 0 {
+            ownsAny = true
+        }
+        if !ownsAny, let blastIndex = pool.firstIndex(of: CardKind.blast) {
+            pool.remove(at: blastIndex)
+            kinds.append(CardKind.blast)
+            usedCategories.append(CardKind.blast.category)
+        }
+
+        // Prefer kinds from categories not offered yet; fall back to any eligible kind.
+        while kinds.count < 3 && !pool.isEmpty {
+            var candidates: [Int] = []
+            var p: Int = 0
+            while p < pool.count {
+                if !usedCategories.contains(pool[p].category) {
+                    candidates.append(p)
+                }
+                p += 1
+            }
+            let pickIndex: Int
+            if candidates.isEmpty {
+                pickIndex = rng.int(in: 0...(pool.count - 1))
+            } else {
+                pickIndex = candidates[rng.int(in: 0...(candidates.count - 1))]
+            }
+            let kind: CardKind = pool[pickIndex]
+            pool.remove(at: pickIndex)
+            kinds.append(kind)
+            usedCategories.append(kind.category)
+        }
+
+        // Blast (when forced in) lands in a seeded slot rather than always first.
+        if !ownsAny && kinds.count > 1 && kinds[0] == CardKind.blast {
+            let slot: Int = rng.int(in: 0...(kinds.count - 1))
+            kinds.swapAt(0, slot)
+        }
+
         var cards: [Card] = []
-        while cards.count < 3 && !pool.isEmpty {
-            let pick: Int = rng.int(in: 0...(pool.count - 1))
-            let kind: CardKind = pool[pick]
-            pool.remove(at: pick)
+        for kind in kinds {
             cards.append(encoreMakeCard(kind: kind, level: level(of: kind) + 1))
         }
         return cards
@@ -494,6 +604,24 @@ struct GameCore {
             }
         }
         round += 1
+        phase = .playing
+        setUpRound()
+    }
+
+    /// Replays the current round from its start with the same echoes (used by the
+    /// tutorial instead of ending the run). Discards this round's recorded taps,
+    /// keeps every earlier round's recording and every card. When the round had
+    /// already finished, its summary is removed and its score taken back out of
+    /// totalScore. Deterministic: the same field as the first attempt.
+    mutating func restartRound() {
+        if phase != .playing, let last = history.last, last.round == round {
+            history.removeLast()
+            totalScore -= last.score
+        }
+        let index: Int = round - 1
+        if index >= 0 && index < recordings.count {
+            recordings[index] = []
+        }
         phase = .playing
         setUpRound()
     }
@@ -525,6 +653,8 @@ struct GameCore {
         statLeaks = 0
         statBestCombo = 0
         statTapsUsed = 0
+        statLivePoints = 0
+        statEchoPoints = 0
 
         while recordings.count < round {
             recordings.append([])
@@ -573,7 +703,9 @@ struct GameCore {
             echoPops: statEchoPops,
             leaks: statLeaks,
             bestCombo: statBestCombo,
-            tapsUsed: statTapsUsed
+            tapsUsed: statTapsUsed,
+            livePoints: statLivePoints,
+            echoPoints: statEchoPoints
         )
         history.append(summary)
         totalScore += roundScore
@@ -679,6 +811,12 @@ struct GameCore {
         statPops += 1
         let points: Int = value * min(combo, Tuning.comboCap) * gain
         roundScore += points
+        switch source {
+        case .live:
+            statLivePoints += points
+        case .echo:
+            statEchoPoints += points
+        }
         events.append(GameEvent.orbPopped(orb: orb, source: source, points: points, combo: combo, byBlast: byBlast))
 
         let splitLevel: Int = level(of: .splitter)

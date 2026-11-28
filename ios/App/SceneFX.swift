@@ -258,6 +258,8 @@ final class FXActions {
     let fieldFlashFade: SKAction
     let arrivalFade: SKAction
     let floorBreath: SKAction
+    /// Halo on a new-layer orb: pulses three times, fades, removes itself.
+    let newOrbHalo: SKAction
 
     /// Number of spark directions, evenly spaced round the circle.
     let sparkDirections: Int = 24
@@ -360,6 +362,14 @@ final class FXActions {
         let breatheDown = SKAction.fadeAlpha(to: 0.52, duration: 1.6)
         breatheDown.timingMode = .easeInEaseOut
         floorBreath = SKAction.repeatForever(SKAction.sequence([breatheUp, breatheDown]))
+
+        let haloUp = SKAction.scale(to: 1.25, duration: 0.3)
+        haloUp.timingMode = .easeInEaseOut
+        let haloDown = SKAction.scale(to: 1.0, duration: 0.3)
+        haloDown.timingMode = .easeInEaseOut
+        newOrbHalo = SKAction.sequence([SKAction.repeat(SKAction.sequence([haloUp, haloDown]), count: 3),
+                                        SKAction.fadeOut(withDuration: 0.4),
+                                        SKAction.removeFromParent()])
 
         let count = 24
         var angles: [CGFloat] = []

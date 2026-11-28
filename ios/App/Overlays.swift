@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 
 // Every SwiftUI screen drawn over the SpriteKit field. Shared fonts, colours,
 // button styles and modifiers live in UIStyle.swift.
@@ -8,6 +9,12 @@ import SwiftUI
 @MainActor
 struct HUDView: View {
     @ObservedObject var hud: EncoreHUD
+    /// The one-time hint or tutorial callout showing now.
+    var caption: EncoreHintMessage? = nil
+    var highlightQuota: Bool = false
+    var highlightPips: Bool = false
+    /// "BLAST ON" after a pick.
+    var toast: String? = nil
 
     var body: some View {
         let v = hud.values
@@ -15,39 +22,225 @@ struct HUDView: View {
             EncoreHUDTopView(round: v.round,
                              totalScore: v.totalScore,
                              roundScore: v.roundScore,
-                             quota: v.quota)
+                             quota: v.quota,
+                             timeStep: v.timeStep,
+                             highlight: highlightQuota)
+            EncoreHUDInfoRowView(echoCount: v.echoCount, blink: v.echoBlink, powers: v.powers)
+                .padding(.top, 6)
+            topCaption
+            toastView
             Spacer(minLength: 0)
             HStack(alignment: .bottom, spacing: 0) {
                 Spacer(minLength: 0)
-                EncoreComboView(combo: v.combo)
+                EncoreComboView(combo: v.combo, fill: v.comboFill)
             }
             .padding(.bottom, 6)
-            TapPipsView(left: v.tapsLeft, budget: v.tapBudget, round: v.round)
+            pipsCaption
+            TapPipsView(left: v.tapsLeft, budget: v.tapBudget, round: v.round,
+                        extra: v.extraTaps, highlight: highlightPips)
                 .padding(.bottom, 8)
             TimeBarView(step: v.timeStep)
         }
         .padding(.horizontal, 14)
         .padding(.top, 6)
         .padding(.bottom, 4)
+        .animation(.easeOut(duration: 0.2), value: caption?.serial)
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: toast)
+    }
+
+    @ViewBuilder
+    private var topCaption: some View {
+        if let c = caption, c.anchor != .pips {
+            EncoreCaptionView(text: c.text, arrowUp: c.anchor == .quota, arrowDown: false)
+                .padding(.top, 8)
+                .transition(.opacity)
+                .id(c.serial)
+        }
+    }
+
+    @ViewBuilder
+    private var pipsCaption: some View {
+        if let c = caption, c.anchor == .pips {
+            EncoreCaptionView(text: c.text, arrowUp: false, arrowDown: true)
+                .padding(.bottom, 6)
+                .transition(.opacity)
+                .id(c.serial)
+        }
+    }
+
+    @ViewBuilder
+    private var toastView: some View {
+        if let t = toast {
+            Text(t)
+                .font(UIEncoreFont.label(28, .black))
+                .foregroundStyle(Palette.gold)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .encoreGlow(Palette.gold, radius: 8)
+                .padding(.top, 10)
+                .transition(.scale(scale: 1.4).combined(with: .opacity))
+        }
     }
 }
 
-/// Round chip, score chip and the quota track, hugging the top safe area.
+/// One short line in large type on a dark capsule, with an optional arrow.
+@MainActor
+struct EncoreCaptionView: View {
+    let text: String
+    let arrowUp: Bool
+    let arrowDown: Bool
+
+    var body: some View {
+        VStack(spacing: 2) {
+            if arrowUp {
+                arrow("arrowtriangle.up.fill")
+            }
+            Text(text)
+                .font(UIEncoreFont.label(19, .heavy))
+                .foregroundStyle(Color.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+                .minimumScaleFactor(0.8)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.78)))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.25), lineWidth: 1))
+            if arrowDown {
+                arrow("arrowtriangle.down.fill")
+            }
+        }
+        .frame(maxWidth: 340)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+
+    private func arrow(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 13, weight: .bold))
+            .foregroundStyle(Color.white.opacity(0.85))
+    }
+}
+
+/// "echoes" with one dot per echo (blinking when it pops), and the owned power-ups.
+@MainActor
+struct EncoreHUDInfoRowView: View {
+    let echoCount: Int
+    let blink: UInt64
+    let powers: [EncoreOwnedPower]
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if echoCount > 0 {
+                echoStrip
+            }
+            Spacer(minLength: 4)
+            if !powers.isEmpty {
+                powerRow
+            }
+        }
+        .frame(height: 24)
+    }
+
+    private var echoStrip: some View {
+        let n = max(1, min(echoCount, 12))
+        return HStack(spacing: 5) {
+            Text("echoes")
+                .font(UIEncoreFont.label(11, .heavy))
+                .foregroundStyle(UIEncoreColor.secondaryText)
+            ForEach(Array(1...n), id: \.self) { i in
+                echoDot(i)
+            }
+            if echoCount > 12 {
+                Text("+")
+                    .font(UIEncoreFont.number(12, .heavy))
+                    .foregroundStyle(UIEncoreColor.secondaryText)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Capsule(style: .continuous).fill(Color.black.opacity(0.4)))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(echoCount == 1 ? "1 echo playing" : "\(echoCount) echoes playing")
+    }
+
+    private func echoDot(_ i: Int) -> some View {
+        let lit = ((blink >> UInt64(i - 1)) & 1) == 1
+        let color = UIEncoreColor.echo(i)
+        return Circle()
+            .fill(color.opacity(lit ? 1.0 : 0.45))
+            .frame(width: 8, height: 8)
+            .scaleEffect(lit ? 1.5 : 1.0)
+            .shadow(color: lit ? color : Color.clear, radius: lit ? 4 : 0)
+            .animation(.easeOut(duration: 0.12), value: lit)
+    }
+
+    private var powerRow: some View {
+        HStack(spacing: 5) {
+            ForEach(powers) { p in
+                EncorePowerChipView(power: p)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(powerSummary)
+    }
+
+    private var powerSummary: String {
+        var parts: [String] = []
+        for p in powers {
+            parts.append("\(p.kind.rawValue) level \(p.level)")
+        }
+        return "Power-ups: " + parts.joined(separator: ", ")
+    }
+}
+
+/// Symbol of an owned power-up with its level as small dots.
+@MainActor
+struct EncorePowerChipView: View {
+    let power: EncoreOwnedPower
+
+    var body: some View {
+        let color = UIEncoreColor.card(power.kind)
+        return HStack(spacing: 2) {
+            Image(systemName: power.kind.symbolName)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(color)
+            VStack(spacing: 1.5) {
+                ForEach(Array(1...max(1, power.level)), id: \.self) { _ in
+                    Circle()
+                        .fill(color)
+                        .frame(width: 3, height: 3)
+                }
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 22)
+        .background(Capsule(style: .continuous).fill(Color.black.opacity(0.45)))
+        .overlay(Capsule(style: .continuous).strokeBorder(color.opacity(0.45), lineWidth: 1))
+    }
+}
+
+/// Room for the back button, round chip, score chip and the quota track, hugging the top safe area.
 @MainActor
 struct EncoreHUDTopView: View {
     let round: Int
     let totalScore: Int
     let roundScore: Int
     let quota: Int
+    var timeStep: Int = 0
+    var highlight: Bool = false
 
     var body: some View {
         VStack(spacing: 7) {
             HStack(spacing: 8) {
+                // The back button is drawn here by ContentView (this HUD ignores touches).
+                Color.clear
+                    .frame(width: 44, height: 44)
                 roundChip
                 Spacer(minLength: 8)
                 scoreChip
             }
-            QuotaBarView(score: roundScore, quota: quota)
+            QuotaBarView(score: roundScore, quota: quota, timeStep: timeStep, highlight: highlight)
         }
     }
 
@@ -90,12 +283,18 @@ struct EncoreHUDTopView: View {
 struct QuotaBarView: View {
     let score: Int
     let quota: Int
+    /// Round progress 0...120, for the last-two-seconds warning.
+    let timeStep: Int
+    /// Lit up while a hint or the tutorial points at the bar.
+    let highlight: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var flash: Double = 0
 
-    init(score: Int, quota: Int) {
+    init(score: Int, quota: Int, timeStep: Int = 0, highlight: Bool = false) {
         self.score = score
         self.quota = quota
+        self.timeStep = timeStep
+        self.highlight = highlight
     }
 
     private var fraction: Double {
@@ -107,7 +306,18 @@ struct QuotaBarView: View {
         return score >= quota
     }
 
+    /// The last 2 seconds (30 steps of 4 ticks) with the goal still unmet.
+    private var urgent: Bool {
+        return !met && timeStep >= 90
+    }
+
+    /// Toggles about four times a second while urgent (steady with Reduce Motion).
+    private var pulseOn: Bool {
+        return urgent && (reduceMotion || (timeStep / 3) % 2 == 0)
+    }
+
     private var fillColor: Color {
+        if urgent { return Palette.danger }
         return met ? Palette.quotaMet : Palette.quotaFill
     }
 
@@ -124,8 +334,9 @@ struct QuotaBarView: View {
                 pulse()
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: pulseOn)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Round score \(score) of \(quota)")
+        .accessibilityLabel(met ? "Round goal met, \(score) of \(quota)" : "Round goal \(score) of \(quota)")
     }
 
     private var track: some View {
@@ -145,17 +356,35 @@ struct QuotaBarView: View {
                     .shadow(color: fillColor.opacity(0.75), radius: met ? 7 : 4)
                 Capsule(style: .continuous)
                     .fill(Color.white.opacity(0.6 * flash))
+                Capsule(style: .continuous)
+                    .strokeBorder(Palette.danger.opacity(pulseOn ? 0.95 : 0.0), lineWidth: 2)
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.white.opacity(highlight ? 0.95 : 0.0), lineWidth: 2)
             }
         }
-        .frame(height: 8)
+        .frame(height: highlight ? 12 : 8)
+        .shadow(color: highlight ? Color.white.opacity(0.8) : Color.clear, radius: highlight ? 8 : 0)
+        .shadow(color: pulseOn ? Palette.danger.opacity(0.9) : Color.clear, radius: pulseOn ? 8 : 0)
         .scaleEffect(x: 1.0, y: 1.0 + 0.7 * CGFloat(flash), anchor: .center)
+    }
+
+    private var leftLabel: String {
+        if met { return "GOAL MET" }
+        if urgent { return "NEED \(quota - score) MORE" }
+        return "ROUND GOAL"
+    }
+
+    private var leftColor: Color {
+        if met { return Palette.quotaMet }
+        if urgent { return Palette.danger }
+        return highlight ? Color.white : UIEncoreColor.secondaryText
     }
 
     private var labels: some View {
         HStack(spacing: 4) {
-            Text(met ? "QUOTA MET" : "QUOTA")
-                .font(UIEncoreFont.label(10, .heavy))
-                .foregroundStyle(met ? Palette.quotaMet : UIEncoreColor.faintText)
+            Text(leftLabel)
+                .font(UIEncoreFont.label(urgent ? 14 : 11, .heavy))
+                .foregroundStyle(leftColor)
             Spacer(minLength: 4)
             if met {
                 Image(systemName: "checkmark.circle.fill")
@@ -187,6 +416,8 @@ struct QuotaBarView: View {
 @MainActor
 struct EncoreComboView: View {
     let combo: Int
+    /// Combo window left in 0...24 (Long Combo owned), or -1 to hide the drain ring.
+    var fill: Int = -1
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -204,19 +435,40 @@ struct EncoreComboView: View {
     private var comboLabel: some View {
         let color = UIEncoreColor.combo(combo)
         let size: CGFloat = combo >= 10 ? 50 : 42
-        return VStack(alignment: .trailing, spacing: -4) {
-            Text("COMBO")
-                .font(UIEncoreFont.label(11, .heavy))
-                .foregroundStyle(color.opacity(0.9))
-            Text("×\(combo)")
-                .font(UIEncoreFont.number(size, .black))
-                .foregroundStyle(LinearGradient(colors: [Color.white, color],
-                                                startPoint: .top,
-                                                endPoint: .bottom))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
+        return HStack(alignment: .bottom, spacing: 6) {
+            if fill >= 0 {
+                drainRing(color)
+                    .padding(.bottom, 10)
+            }
+            VStack(alignment: .trailing, spacing: -4) {
+                Text("COMBO")
+                    .font(UIEncoreFont.label(11, .heavy))
+                    .foregroundStyle(color.opacity(0.9))
+                Text("×\(combo)")
+                    .font(UIEncoreFont.number(size, .black))
+                    .foregroundStyle(LinearGradient(colors: [Color.white, color],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
         }
         .encoreGlow(color, radius: combo >= 8 ? 10 : 6)
+    }
+
+    /// Thin ring that drains over the combo window, so a longer window is visible.
+    private func drainRing(_ color: Color) -> some View {
+        let f = CGFloat(min(24, max(0, fill))) / 24.0
+        return ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.18), lineWidth: 3)
+            Circle()
+                .trim(from: 0, to: f)
+                .stroke(color, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 24, height: 24)
+        .accessibilityHidden(true)
     }
 }
 
@@ -225,6 +477,10 @@ struct TapPipsView: View {
     let left: Int
     let budget: Int
     let round: Int
+    /// Taps from the Extra Taps card, drawn in gold at the end of the row.
+    var extra: Int = 0
+    /// Lit up while a hint or the tutorial points at the pips.
+    var highlight: Bool = false
 
     private var low: Bool {
         return left <= 2
@@ -251,21 +507,25 @@ struct TapPipsView: View {
     private var pips: some View {
         HStack(spacing: 6) {
             ForEach(0..<max(0, budget), id: \.self) { i in
-                pip(spent: i >= left)
+                pip(spent: i >= left, bonus: i >= budget - extra)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Capsule(style: .continuous).fill(Color.black.opacity(0.35)))
+        .background(Capsule(style: .continuous).fill(Color.black.opacity(highlight ? 0.6 : 0.35)))
         .overlay(Capsule(style: .continuous).strokeBorder(liveColor.opacity(low ? 0.5 : 0.0), lineWidth: 1))
+        .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(highlight ? 0.95 : 0.0), lineWidth: 2))
+        .shadow(color: highlight ? Color.white.opacity(0.7) : Color.clear, radius: highlight ? 8 : 0)
+        .scaleEffect(highlight ? 1.12 : 1.0)
     }
 
-    private func pip(spent: Bool) -> some View {
+    private func pip(spent: Bool, bonus: Bool) -> some View {
+        let color: Color = (bonus && !low) ? Palette.gold : liveColor
         return Circle()
-            .fill(spent ? Color.white.opacity(0.18) : liveColor)
+            .fill(spent ? Color.white.opacity(0.18) : color)
             .frame(width: 10, height: 10)
             .scaleEffect(spent ? 0.5 : 1.0)
-            .shadow(color: spent ? Color.clear : liveColor.opacity(0.85), radius: spent ? 0 : 4)
+            .shadow(color: spent ? Color.clear : color.opacity(0.85), radius: spent ? 0 : 4)
     }
 
     private var counter: some View {
@@ -311,11 +571,14 @@ struct TimeBarView: View {
 @MainActor
 struct BannerOverlay: View {
     let text: String
+    /// "You 7 pts - Echoes 12 pts" and, the first time, how round 2 works.
+    let lines: [String]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lit: Bool = false
 
-    init(text: String) {
+    init(text: String, lines: [String] = []) {
         self.text = text
+        self.lines = lines
     }
 
     /// The N in "ENCORE ×N", 0 if the text has no number.
@@ -336,6 +599,9 @@ struct BannerOverlay: View {
             if count > 0 {
                 dots
             }
+            ForEach(lines.indices, id: \.self) { i in
+                bannerLine(lines[i], first: i == 0)
+            }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
@@ -344,7 +610,19 @@ struct BannerOverlay: View {
             lit = true
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
+        .accessibilityLabel(([text] + lines).joined(separator: ". "))
+    }
+
+    private func bannerLine(_ line: String, first: Bool) -> some View {
+        Text(line)
+            .font(UIEncoreFont.label(first ? 18 : 20, first ? .bold : .heavy))
+            .foregroundStyle(first ? UIEncoreColor.secondaryText : Color.white)
+            .multilineTextAlignment(.center)
+            .lineLimit(3)
+            .minimumScaleFactor(0.8)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 320)
+            .shadow(color: Color.black.opacity(0.9), radius: 3)
     }
 
     private var headline: some View {
@@ -395,7 +673,7 @@ struct BannerOverlay: View {
                            startRadius: 0,
                            endRadius: 160)
         }
-        .frame(width: 440, height: 300)
+        .frame(width: 440, height: lines.count > 1 ? 420 : 340)
         .allowsHitTesting(false)
     }
 
@@ -427,15 +705,17 @@ struct TitleOverlay: View {
             VStack(spacing: 0) {
                 Spacer(minLength: 8)
                 EncoreOrbMotifView()
-                    .frame(width: 150, height: 150)
+                    .frame(width: 120, height: 120)
                 EncoreWordmarkView()
-                howTo
+                EncoreHowToStepsView()
                     .padding(.top, 8)
-                Spacer(minLength: 16)
+                Spacer(minLength: 14)
                 playButton
+                learnButtons
+                    .padding(.top, 14)
                 bestChips
-                    .padding(.top, 20)
-                Spacer(minLength: 16)
+                    .padding(.top, 14)
+                Spacer(minLength: 14)
                 toggles
                 FeedbackButton()
                     .font(UIEncoreFont.label(14, .semibold))
@@ -471,19 +751,30 @@ struct TitleOverlay: View {
         .ignoresSafeArea()
     }
 
-    private var howTo: some View {
-        Text("Tap the orbs. Every round, your earlier selves play along.")
-            .font(UIEncoreFont.label(18, .semibold))
-            .foregroundStyle(Color.white.opacity(0.85))
-            .multilineTextAlignment(.center)
-            .lineLimit(3)
-            .minimumScaleFactor(0.75)
-            .padding(.horizontal, 36)
+    /// "Tutorial" (the guided walkthrough) and "How to play" (hints back on, then a run).
+    private var learnButtons: some View {
+        HStack(spacing: 12) {
+            Button {
+                Haptics.shared.select()
+                model.startTutorial()
+            } label: {
+                Label("Tutorial", systemImage: "graduationcap.fill")
+            }
+            .buttonStyle(EncoreGhostButtonStyle())
+            Button {
+                Haptics.shared.select()
+                model.startHowToPlay()
+            } label: {
+                Label("How to play", systemImage: "lightbulb.fill")
+            }
+            .buttonStyle(EncoreGhostButtonStyle())
+        }
+        .padding(.horizontal, 16)
     }
 
     private var playButton: some View {
         Button {
-            model.startRun()
+            model.playTapped()
         } label: {
             Label("Play", systemImage: "play.fill")
         }
@@ -571,6 +862,39 @@ struct EncoreWordmarkView: View {
             .lineLimit(1)
             .minimumScaleFactor(0.5)
             .encoreGlow(Palette.accent, radius: 10)
+    }
+}
+
+/// Three tiny numbered steps: tap, echoes, goal and power-ups.
+@MainActor
+struct EncoreHowToStepsView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            step(1, symbol: "hand.tap.fill", text: "Tap the orbs.", color: UIEncoreColor.echo(1))
+            step(2, symbol: "arrow.triangle.2.circlepath", text: "Each round replays as an echo.", color: UIEncoreColor.echo(2))
+            step(3, symbol: "flag.fill", text: "Beat the round goal, pick power-ups.", color: Palette.quotaMet)
+        }
+        .padding(.horizontal, 30)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func step(_ n: Int, symbol: String, text: String, color: Color) -> some View {
+        HStack(spacing: 10) {
+            Text("\(n)")
+                .font(UIEncoreFont.number(14, .black))
+                .foregroundStyle(Palette.background)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(color))
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(color)
+                .frame(width: 22)
+            Text(text)
+                .font(UIEncoreFont.label(16, .semibold))
+                .foregroundStyle(Color.white.opacity(0.88))
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+        }
     }
 }
 
@@ -711,32 +1035,64 @@ struct CardPickOverlay: View {
     let cards: [Card]
     /// The round just cleared, for the heading; 0 hides it.
     let round: Int
+    /// First pick ever: add "These are upgrades, not game modes."
+    let firstTime: Bool
+    /// Tutorial text shown above the cards.
+    let coachText: String?
     let onPick: (Card) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown: Bool = false
 
-    init(cards: [Card], round: Int = 0, onPick: @escaping (Card) -> Void) {
+    init(cards: [Card], round: Int = 0, firstTime: Bool = false, coachText: String? = nil,
+         onPick: @escaping (Card) -> Void) {
         self.cards = cards
         self.round = round
+        self.firstTime = firstTime
+        self.coachText = coachText
         self.onPick = onPick
     }
 
     var body: some View {
         ZStack {
             backdrop
-            VStack(spacing: 14) {
-                Spacer(minLength: 8)
-                heading
-                ForEach(cards.indices, id: \.self) { i in
-                    cardButton(cards[i], index: i)
+            GeometryReader { geo in
+                ScrollView(.vertical, showsIndicators: false) {
+                    content
+                        .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 }
-                Spacer(minLength: 8)
             }
-            .padding(.horizontal, 18)
         }
         .onAppear {
             shown = true
         }
+    }
+
+    private var content: some View {
+        VStack(spacing: 12) {
+            Spacer(minLength: 52)
+            if let text = coachText {
+                coachBox(text)
+            }
+            heading
+            ForEach(cards.indices, id: \.self) { i in
+                cardButton(cards[i], index: i)
+            }
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 18)
+    }
+
+    private func coachBox(_ text: String) -> some View {
+        Text(text)
+            .font(UIEncoreFont.label(18, .bold))
+            .foregroundStyle(Color.white)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(14)
+            .frame(maxWidth: .infinity)
+            .encoreCardBackground(accent: Palette.gold, cornerRadius: 18)
+            .opacity(shown ? 1.0 : 0.0)
+            .animation(.easeOut(duration: 0.25), value: shown)
     }
 
     private var backdrop: some View {
@@ -758,12 +1114,17 @@ struct CardPickOverlay: View {
                     .font(UIEncoreFont.label(13, .heavy))
                     .foregroundStyle(Palette.quotaMet)
             }
-            Text("Pick an upgrade")
+            Text("Choose a power-up")
                 .font(UIEncoreFont.label(30, .black))
                 .foregroundStyle(Color.white)
-            Text(subtitle)
+            Text("It lasts for the rest of this run.")
                 .font(UIEncoreFont.label(15, .semibold))
                 .foregroundStyle(UIEncoreColor.secondaryText)
+            if firstTime {
+                Text("These are upgrades, not game modes.")
+                    .font(UIEncoreFont.label(16, .heavy))
+                    .foregroundStyle(Palette.gold)
+            }
         }
         .multilineTextAlignment(.center)
         .lineLimit(2)
@@ -773,13 +1134,6 @@ struct CardPickOverlay: View {
         .animation(.easeOut(duration: 0.25), value: shown)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
-    }
-
-    private var subtitle: String {
-        if round > 0 {
-            return "It lasts the rest of the run, from round \(round + 1)."
-        }
-        return "It lasts the rest of the run."
     }
 
     private func cardButton(_ card: Card, index: Int) -> some View {
@@ -815,12 +1169,13 @@ struct CardFaceView: View {
     }
 
     var body: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 14) {
             icon
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
+                categoryChip
                 titleRow
                 Text(card.detail)
-                    .font(UIEncoreFont.label(16, .medium))
+                    .font(UIEncoreFont.label(15, .medium))
                     .foregroundStyle(Color.white.opacity(0.86))
                     .multilineTextAlignment(.leading)
                     .lineLimit(3)
@@ -846,17 +1201,30 @@ struct CardFaceView: View {
                                      endRadius: 34))
             Circle()
                 .strokeBorder(accent.opacity(0.7), lineWidth: 1.5)
-            Image(systemName: card.symbol)
-                .font(.system(size: 28, weight: .bold))
-                .foregroundStyle(accent)
-                .encoreGlow(accent, radius: 6)
+            EncoreCardArtView(kind: card.kind, level: card.level, accent: accent)
         }
-        .frame(width: 62, height: 62)
+        .frame(width: 66, height: 66)
         .accessibilityHidden(true)
+    }
+
+    private var categoryChip: some View {
+        Text(card.kind.category.tag)
+            .tracking(1.2)
+            .font(UIEncoreFont.label(10, .heavy))
+            .foregroundStyle(accent)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Capsule(style: .continuous).fill(accent.opacity(0.16)))
+            .overlay(Capsule(style: .continuous).strokeBorder(accent.opacity(0.5), lineWidth: 1))
     }
 
     private var titleRow: some View {
         HStack(spacing: 8) {
+            Image(systemName: card.symbol)
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(accent)
             Text(card.title)
                 .font(UIEncoreFont.label(22, .heavy))
                 .foregroundStyle(Color.white)
@@ -927,7 +1295,7 @@ struct GameOverOverlay: View {
                 scoreText
                 statsRow
                     .padding(.top, 8)
-                if !ifOnlyParts.isEmpty {
+                if !info.reason.isEmpty || !ifOnlyParts.isEmpty {
                     ifOnlyCard
                         .padding(.top, 22)
                 }
@@ -1030,28 +1398,36 @@ struct GameOverOverlay: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// The plain reason first, then the "if only" detail, then one tip.
     private var ifOnlyText: some View {
-        let parts = ifOnlyParts
-        let lead = parts.first ?? ""
-        let rest = parts.dropFirst().joined(separator: "  ·  ")
-        return VStack(alignment: .leading, spacing: 4) {
-            Text("IF ONLY")
+        let rest = ifOnlyParts.joined(separator: "  ·  ")
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("RUN OVER")
                 .tracking(1.5)
                 .font(UIEncoreFont.label(12, .heavy))
                 .foregroundStyle(Palette.danger)
-            Text(lead)
+            Text(info.reason)
                 .font(UIEncoreFont.label(20, .heavy))
                 .foregroundStyle(Color.white)
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
             if !rest.isEmpty {
-                Text(rest)
+                Text("If only: " + rest)
                     .font(UIEncoreFont.label(15, .semibold))
                     .foregroundStyle(UIEncoreColor.secondaryText)
                     .multilineTextAlignment(.leading)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if !info.tip.isEmpty {
+                Text(info.tip)
+                    .font(UIEncoreFont.label(15, .bold))
+                    .foregroundStyle(Palette.gold)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
             }
         }
     }
@@ -1067,7 +1443,7 @@ struct GameOverOverlay: View {
             Button {
                 onTitle()
             } label: {
-                Text("Title")
+                Label("Back to title", systemImage: "house.fill")
             }
             .buttonStyle(EncoreGhostButtonStyle())
         }
@@ -1101,6 +1477,441 @@ struct GameOverOverlay: View {
             withAnimation(.easeOut(duration: 0.08)) {
                 shownScore = value
             }
+        }
+    }
+}
+
+// MARK: Card art
+
+/// Tiny looping picture of what a card does, drawn in a Canvas. Still with Reduce Motion.
+@MainActor
+struct EncoreCardArtView: View {
+    let kind: CardKind
+    let level: Int
+    let accent: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(kind: CardKind, level: Int, accent: Color) {
+        self.kind = kind
+        self.level = level
+        self.accent = accent
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { timeline in
+            Canvas { context, size in
+                let phase: Double = reduceMotion ? EncoreCardArt.stillPhase(kind) : EncoreCardArt.phase(timeline.date)
+                EncoreCardArt.draw(kind, level: level, phase: phase, accent: accent, in: &context, size: size)
+            }
+        }
+        .frame(width: 56, height: 56)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Drawing for EncoreCardArtView: 3-6 simple shapes per card.
+enum EncoreCardArt {
+    static let period: Double = 1.6
+
+    static func phase(_ date: Date) -> Double {
+        let t: Double = date.timeIntervalSinceReferenceDate
+        return t.truncatingRemainder(dividingBy: period) / period
+    }
+
+    /// A frame that shows the effect when Reduce Motion stops the loop.
+    static func stillPhase(_ kind: CardKind) -> Double {
+        switch kind {
+        case .blast, .aftershock: return 0.55
+        case .splitter: return 0.9
+        case .longCombo: return 0.35
+        case .wideEchoes: return 0.8
+        case .golden, .extraTaps, .echoGain, .liveGain: return 0.25
+        }
+    }
+
+    static func draw(_ kind: CardKind, level: Int, phase p: Double, accent: Color,
+                     in ctx: inout GraphicsContext, size: CGSize) {
+        let c = CGPoint(x: size.width / 2, y: size.height / 2)
+        let wave: Double = 0.5 + 0.5 * sin(2.0 * Double.pi * p)
+        switch kind {
+        case .blast:
+            // A tapped orb bursts; the ring catches two neighbours.
+            let r = CGFloat(4.0 + 24.0 * p)
+            let fade: Double = r < 15 ? 1.0 : max(0.0, 1.0 - Double(r - 15) / 8.0)
+            dot(&ctx, CGPoint(x: c.x - 17, y: c.y + 8), 5, Color.white.opacity(0.8 * fade))
+            dot(&ctx, CGPoint(x: c.x + 17, y: c.y - 6), 5, Color.white.opacity(0.8 * fade))
+            dot(&ctx, c, 6, accent.opacity(max(0.15, 1.0 - p * 2.5)))
+            ring(&ctx, c, r, accent.opacity(1.0 - p), 2.5)
+        case .aftershock:
+            // One ring sets off a second ring.
+            let left = CGPoint(x: c.x - 12, y: c.y + 4)
+            let right = CGPoint(x: c.x + 12, y: c.y - 4)
+            let a: Double = min(1.0, p * 2.0)
+            dot(&ctx, left, 5, accent.opacity(max(0.2, 1.0 - a)))
+            dot(&ctx, right, 5, Color.white.opacity(p < 0.45 ? 0.85 : 0.2))
+            ring(&ctx, left, CGFloat(4.0 + 18.0 * a), accent.opacity(1.0 - a), 2.5)
+            if p > 0.45 {
+                let q: Double = (p - 0.45) / 0.55
+                ring(&ctx, right, CGFloat(4.0 + 18.0 * q), Color.white.opacity(1.0 - q), 2.5)
+            }
+        case .splitter:
+            // One circle becomes two (three at level 2).
+            if p < 0.35 {
+                dot(&ctx, c, 10, accent)
+            } else {
+                let e: Double = min(1.0, (p - 0.35) / 0.3)
+                let ease: Double = 1.0 - (1.0 - e) * (1.0 - e)
+                let n: Int = level >= 2 ? 3 : 2
+                for i in 0..<n {
+                    let f: Double = Double(i) / Double(n - 1)
+                    let x = c.x + CGFloat((f * 2.0 - 1.0) * 16.0 * ease)
+                    let y = c.y - CGFloat(9.0 * sin(Double.pi * e))
+                    dot(&ctx, CGPoint(x: x, y: y), 6, accent)
+                }
+            }
+        case .golden:
+            // A gold dot twinkling among grey ones.
+            let greys: [CGPoint] = [CGPoint(x: c.x - 18, y: c.y - 12), CGPoint(x: c.x + 17, y: c.y - 14),
+                                    CGPoint(x: c.x - 15, y: c.y + 15), CGPoint(x: c.x + 18, y: c.y + 12)]
+            for g in greys {
+                dot(&ctx, g, 4.5, Color.white.opacity(0.35))
+            }
+            dot(&ctx, c, CGFloat(7.0 + 1.5 * wave), Palette.gold)
+            ring(&ctx, c, CGFloat(10.0 + 4.0 * wave), Palette.gold.opacity(0.25 + 0.5 * wave), 1.5)
+        case .extraTaps:
+            // Tap pips, the last two gold, with "+2".
+            for i in 0..<5 {
+                let x = c.x + CGFloat(i - 2) * 9
+                let bonus: Bool = i >= 3
+                let r: CGFloat = bonus ? CGFloat(3.5 + 1.2 * wave) : 3.5
+                dot(&ctx, CGPoint(x: x, y: c.y + 10), r, bonus ? Palette.gold : Color.white.opacity(0.7))
+            }
+            label(&ctx, "+2", CGPoint(x: c.x + 13, y: c.y - 8), Palette.gold, 15)
+        case .echoGain:
+            // A ghost ring with its multiplier.
+            ctx.stroke(circle(c, 15), with: .color(accent.opacity(0.4 + 0.5 * wave)),
+                       style: StrokeStyle(lineWidth: 2.5, dash: [4, 3]))
+            label(&ctx, "×\(1 + level)", c, Color.white, 15)
+        case .liveGain:
+            // Your (gold) tap ring with its multiplier.
+            ring(&ctx, c, CGFloat(13.0 + 4.0 * wave), Palette.gold.opacity(0.9), 2.5)
+            label(&ctx, "×\(1 + 2 * level)", c, Palette.gold, 15)
+        case .wideEchoes:
+            // A ghost ring growing past its old reach.
+            dot(&ctx, c, 4, Color.white.opacity(0.8))
+            ring(&ctx, c, 9, accent.opacity(0.3), 1.5)
+            ctx.stroke(circle(c, CGFloat(9.0 + 17.0 * p)), with: .color(accent.opacity(1.0 - 0.7 * p)),
+                       style: StrokeStyle(lineWidth: 2.5, dash: [4, 3]))
+        case .longCombo:
+            // A clock arc draining slowly.
+            ring(&ctx, c, 18, Color.white.opacity(0.15), 3)
+            var arc = Path()
+            arc.addArc(center: c, radius: 18, startAngle: .degrees(-90),
+                       endAngle: .degrees(-90.0 + 360.0 * (1.0 - p)), clockwise: false)
+            ctx.stroke(arc, with: .color(accent), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+            label(&ctx, "×", c, accent, 14)
+        }
+    }
+
+    static func circle(_ c: CGPoint, _ r: CGFloat) -> Path {
+        return Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+    }
+
+    static func dot(_ ctx: inout GraphicsContext, _ c: CGPoint, _ r: CGFloat, _ color: Color) {
+        ctx.fill(circle(c, r), with: .color(color))
+    }
+
+    static func ring(_ ctx: inout GraphicsContext, _ c: CGPoint, _ r: CGFloat, _ color: Color, _ width: CGFloat) {
+        ctx.stroke(circle(c, r), with: .color(color), lineWidth: width)
+    }
+
+    static func label(_ ctx: inout GraphicsContext, _ text: String, _ at: CGPoint, _ color: Color, _ size: CGFloat) {
+        let t = Text(text)
+            .font(.system(size: size, weight: .black, design: .rounded))
+            .foregroundColor(color)
+        ctx.draw(t, at: at, anchor: .center)
+    }
+}
+
+// MARK: Tutorial coach marks
+
+/// Dims the field (drawn under the HUD) with a hole around a focused spot.
+@MainActor
+struct EncoreCoachScrimView: View {
+    let mark: EncoreCoachMark
+
+    private var spot: CGPoint? {
+        if case .point(let p, _) = mark.focus { return p }
+        return nil
+    }
+
+    private var radius: CGFloat {
+        if case .point(_, let r) = mark.focus { return r }
+        return 0
+    }
+
+    private var dim: Double {
+        return mark.focus == .centered ? 0.7 : 0.55
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(dim)
+            if let p = spot {
+                Circle()
+                    .frame(width: radius * 2 + 14, height: radius * 2 + 14)
+                    .position(p)
+                    .blendMode(.destinationOut)
+            }
+        }
+        .compositingGroup()
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+/// The coach card: a ring on the target, an arrow, one sentence, and "Got it" (or the tap hint).
+@MainActor
+struct EncoreCoachOverlay: View {
+    let mark: EncoreCoachMark
+    let onConfirm: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse: Bool = false
+
+    init(mark: EncoreCoachMark, onConfirm: @escaping () -> Void) {
+        self.mark = mark
+        self.onConfirm = onConfirm
+    }
+
+    private var spot: CGPoint? {
+        if case .point(let p, _) = mark.focus { return p }
+        return nil
+    }
+
+    private var radius: CGFloat {
+        if case .point(_, let r) = mark.focus { return r }
+        return 0
+    }
+
+    private var ringColor: Color {
+        return mark.ringLayer > 0 ? UIEncoreColor.echo(mark.ringLayer) : Color.white
+    }
+
+    private var accent: Color {
+        return mark.ringLayer > 0 ? UIEncoreColor.echo(mark.ringLayer) : Palette.accent
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                ringLayer
+                placedCard(geo)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            if !reduceMotion {
+                pulse = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var ringLayer: some View {
+        if let p = spot {
+            Circle()
+                .stroke(ringColor, lineWidth: 4)
+                .frame(width: radius * 2 + 10, height: radius * 2 + 10)
+                .shadow(color: ringColor.opacity(0.9), radius: 8)
+                .scaleEffect(pulse ? 1.12 : 1.0)
+                .animation(reduceMotion ? nil : Animation.easeInOut(duration: 0.7).repeatForever(autoreverses: true),
+                           value: pulse)
+                .position(p)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func placedCard(_ geo: GeometryProxy) -> some View {
+        let h: CGFloat = geo.size.height
+        let top: CGFloat = max(geo.safeAreaInsets.top, 20)
+        let bottom: CGFloat = max(geo.safeAreaInsets.bottom, 12)
+        switch mark.focus {
+        case .centered:
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                card(arrowUp: false, arrowDown: false)
+                Spacer(minLength: 0)
+            }
+        case .quotaBar:
+            VStack(spacing: 0) {
+                Color.clear.frame(height: top + 128)
+                card(arrowUp: true, arrowDown: false)
+                Spacer(minLength: 0)
+            }
+        case .pips:
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                card(arrowUp: false, arrowDown: true)
+                Color.clear.frame(height: bottom + 50)
+            }
+        case .point(let p, let r):
+            if p.y > h * 0.5 {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    card(arrowUp: false, arrowDown: true)
+                    Color.clear.frame(height: max(0, h - p.y + r + 14))
+                }
+            } else {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: max(0, p.y + r + 14))
+                    card(arrowUp: true, arrowDown: false)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private func card(arrowUp: Bool, arrowDown: Bool) -> some View {
+        VStack(spacing: 6) {
+            if arrowUp {
+                arrow("arrowtriangle.up.fill")
+            }
+            VStack(spacing: 12) {
+                Text(mark.text)
+                    .font(UIEncoreFont.label(22, .heavy))
+                    .foregroundStyle(Color.white)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                actionRow
+            }
+            .padding(18)
+            .frame(maxWidth: 340)
+            .encoreCardBackground(accent: accent, cornerRadius: 22)
+            if arrowDown {
+                arrow("arrowtriangle.down.fill")
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private func arrow(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 22, weight: .bold))
+            .foregroundStyle(ringColor)
+            .shadow(color: Color.black.opacity(0.8), radius: 3)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var actionRow: some View {
+        switch mark.action {
+        case .tapTarget:
+            Label("Tap the highlighted orb", systemImage: "hand.tap.fill")
+                .font(UIEncoreFont.label(15, .bold))
+                .foregroundStyle(accent)
+        case .gotIt:
+            confirmButton("Got it")
+        case .tryAgain:
+            confirmButton("Try again")
+        case .play:
+            confirmButton("Play")
+        }
+    }
+
+    private func confirmButton(_ title: String) -> some View {
+        Button {
+            Haptics.shared.select()
+            onConfirm()
+        } label: {
+            Text(title)
+        }
+        .buttonStyle(EncorePrimaryButtonStyle(fontSize: 22, height: 54, maxWidth: 220))
+    }
+}
+
+// MARK: Pause
+
+/// Small chevron chip at the top-left of the HUD; opens the pause card.
+@MainActor
+struct EncoreBackButtonView: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(Color.black.opacity(0.5))
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.3), lineWidth: 1)
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.9))
+            }
+            .frame(width: 38, height: 38)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(EncoreCardButtonStyle())
+        .accessibilityLabel("Pause")
+    }
+}
+
+@MainActor
+struct EncorePauseOverlay: View {
+    let tutorial: Bool
+    let onResume: () -> Void
+    let onRestart: () -> Void
+    let onSkipTutorial: () -> Void
+    let onTitle: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.62)
+                .ignoresSafeArea()
+            VStack(spacing: 14) {
+                Text("Paused")
+                    .font(UIEncoreFont.label(40, .black))
+                    .foregroundStyle(Color.white)
+                    .accessibilityAddTraits(.isHeader)
+                Button {
+                    onResume()
+                } label: {
+                    Label("Resume", systemImage: "play.fill")
+                }
+                .buttonStyle(EncorePrimaryButtonStyle(fontSize: 26, height: 64, maxWidth: 260))
+                secondButton
+                Button {
+                    onTitle()
+                } label: {
+                    Label("Back to title", systemImage: "house.fill")
+                }
+                .buttonStyle(EncoreGhostButtonStyle())
+            }
+            .padding(26)
+            .frame(maxWidth: 330)
+            .encoreCardBackground(accent: Palette.accent)
+            .padding(.horizontal, 24)
+        }
+    }
+
+    @ViewBuilder
+    private var secondButton: some View {
+        if tutorial {
+            Button {
+                onSkipTutorial()
+            } label: {
+                Label("Skip tutorial", systemImage: "forward.end.fill")
+            }
+            .buttonStyle(EncoreGhostButtonStyle())
+        } else {
+            Button {
+                onRestart()
+            } label: {
+                Label("Restart run", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(EncoreGhostButtonStyle())
         }
     }
 }

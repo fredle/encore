@@ -1,6 +1,12 @@
 import SpriteKit
 import UIKit
 
+/// A splitter child hopping out of its parent: a decaying x offset plus a small arc.
+private struct EncoreSceneHop {
+    var dx: CGFloat
+    var frames: Int
+}
+
 /// Draws the field, steps the core on a fixed timestep and turns its events
 /// into nodes, sound and haptics. The core owns every position and score.
 @MainActor
@@ -41,6 +47,12 @@ final class GameScene: SKScene {
     private var floorMet: Bool = false
     private var comboGlowLevel: CGFloat = 0
     private var shake: FXShake = FXShake()
+    /// Frames each echo's HUD dot stays lit after it pops something (index = echo round - 1).
+    private var echoBlinkFrames: [Int] = Array(repeating: 0, count: 64)
+    private var hops: [Int: EncoreSceneHop] = [:]
+    private let hopFrames: Int = 12
+    /// x of the most recent pop, where splitter children hop out from.
+    private var lastPopX: CGFloat = 0
 
     private let tex: FXTextures
     private let act: FXActions
@@ -191,6 +203,13 @@ final class GameScene: SKScene {
     func clearOrbs() {
         orbLayer.removeAllChildren()
         orbNodes.removeAll()
+        hops.removeAll()
+    }
+
+    /// Resume without catch-up: the next frame starts timing afresh.
+    func resetClock() {
+        accumulator = 0
+        lastTime = 0
     }
 
     func clearField() {
@@ -215,6 +234,9 @@ final class GameScene: SKScene {
         accumulator = 0
         lastTime = 0
         comboFrames = 0
+        for i in 0..<echoBlinkFrames.count {
+            echoBlinkFrames[i] = 0
+        }
     }
 
     // MARK: Frame loop
@@ -250,6 +272,11 @@ final class GameScene: SKScene {
                 let events = model.core.step()
                 handle(events, newest: model.core.round)
                 if model.core.phase != .playing { break }
+                if let layer = model.tutorialOrbLayer {
+                    checkTutorialOrb(model, layer: layer)
+                }
+                // A tutorial coach mark froze play mid-batch.
+                if !model.canStep { break }
             }
             // Too far behind (or the round ended): drop the remainder.
             if accumulator >= stepInterval { accumulator = 0 }
@@ -259,7 +286,15 @@ final class GameScene: SKScene {
 
         syncOrbs(model)
         updateAmbience(model)
-        model.refreshHUD(shownCombo: comboFrames > 0 ? model.core.combo : 0)
+        var blink: UInt64 = 0
+        let echoes = min(echoBlinkFrames.count, model.core.echoCount)
+        if echoes > 0 {
+            for i in 0..<echoes where echoBlinkFrames[i] > 0 {
+                echoBlinkFrames[i] -= 1
+                blink |= (UInt64(1) << UInt64(i))
+            }
+        }
+        model.refreshHUD(shownCombo: comboFrames > 0 ? model.core.combo : 0, echoBlink: blink)
 
         if model.core.phase != .playing {
             model.coreLeftPlaying()
@@ -267,14 +302,123 @@ final class GameScene: SKScene {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let model = model, model.canStep else { return }
-        livePlucks = 0
-        burstSounds = 0
+        guard let model = model else { return }
+        if model.canStep {
+            livePlucks = 0
+            burstSounds = 0
+            for touch in touches {
+                let p = touch.location(in: self)
+                let events = model.core.liveTap(x: Double(p.x), y: Double(p.y))
+                handle(events, newest: model.core.round)
+            }
+            if model.core.tapsLeft == 2 && model.core.tapBudget > 2 {
+                model.raiseHint(.tapsLow)
+            }
+            return
+        }
+        // Tutorial freeze: only the highlighted orb takes a tap; other taps are ignored and free.
+        guard model.tutorialHold, !model.paused, model.screen == .playing,
+              let targetId = model.tutorialTapOrbId else { return }
+        guard let orb = model.core.orbs.first(where: { (o: Orb) -> Bool in o.id == targetId }) else {
+            model.tutorialTargetTapped()
+            return
+        }
+        let reach: Double = orb.radius + Tuning.liveReach + 12
         for touch in touches {
             let p = touch.location(in: self)
-            let events = model.core.liveTap(x: Double(p.x), y: Double(p.y))
-            handle(events, newest: model.core.round)
+            let dx: Double = Double(p.x) - orb.x
+            let dy: Double = Double(p.y) - orb.y
+            if dx * dx + dy * dy <= reach * reach {
+                if model.core.tapsLeft > 0 {
+                    livePlucks = 0
+                    burstSounds = 0
+                    let events = model.core.liveTap(x: orb.x, y: orb.y)
+                    handle(events, newest: model.core.round)
+                }
+                model.tutorialTargetTapped()
+                return
+            }
         }
+    }
+
+    // MARK: Tutorial helpers
+
+    /// A scene point and radius in the SKView's coordinates, or nil when the scene has no view yet.
+    private func viewSpot(_ p: CGPoint, radius: CGFloat) -> (CGPoint?, CGFloat) {
+        guard view != nil else { return (nil, radius) }
+        let c = convertPoint(toView: p)
+        let e = convertPoint(toView: CGPoint(x: p.x + radius, y: p.y))
+        return (c, max(18, abs(e.x - c.x)))
+    }
+
+    /// Freezes on the first orb of `layer` that is around mid-screen.
+    private func checkTutorialOrb(_ model: GameModel, layer: Int) {
+        let h = model.core.fieldHeight
+        for orb in model.core.orbs where orb.layer == layer && !orb.isChild {
+            if orb.y <= h * 0.55 && orb.y >= h * 0.22 {
+                let spot = viewSpot(CGPoint(x: CGFloat(orb.x), y: CGFloat(orb.y)), radius: CGFloat(orb.radius) + 10)
+                model.tutorialOrbReached(orbId: orb.id, viewPoint: spot.0, viewRadius: spot.1)
+                return
+            }
+        }
+    }
+
+    /// Whether `event` is the first visible sign of the card picked in the tutorial.
+    private func calloutMatches(_ kind: CardKind, _ event: GameEvent) -> Bool {
+        switch event {
+        case .orbSpawned(let orb):
+            return (kind == .splitter && orb.isChild) || (kind == .golden && orb.isGolden)
+        case .tap(x: _, y: _, source: let source, hit: let hit):
+            return kind == .wideEchoes && hit && source != TapSource.live
+        case .tapRefused(x: _, y: _):
+            return false
+        case .orbPopped(orb: _, source: let source, points: _, combo: let combo, byBlast: _):
+            switch kind {
+            case .liveGain:
+                return source == TapSource.live
+            case .echoGain:
+                return source != TapSource.live
+            case .longCombo:
+                return combo >= 2
+            default:
+                return false
+            }
+        case .blast(x: _, y: _, radius: _, source: _):
+            return kind == .blast || kind == .aftershock
+        case .orbLeaked(orb: _, penalty: _):
+            return false
+        }
+    }
+
+    /// "That was you, in round N." in the echo's colour, right at its first pop.
+    private func showEchoNote(at point: CGPoint, round: Int) {
+        let text = "That was you, in round \(round)."
+        let color = Palette.echoUIColor(round: round)
+        let label = SKLabelNode(fontNamed: "AvenirNext-Heavy")
+        label.text = text
+        label.fontSize = 17
+        label.fontColor = color
+        label.verticalAlignmentMode = .center
+        label.horizontalAlignmentMode = .center
+        let shadow = SKLabelNode(fontNamed: "AvenirNext-Heavy")
+        shadow.text = text
+        shadow.fontSize = 17
+        shadow.fontColor = SKColor(white: 0, alpha: 0.75)
+        shadow.verticalAlignmentMode = .center
+        shadow.horizontalAlignmentMode = .center
+        shadow.position = CGPoint(x: 1.2, y: -1.8)
+        shadow.zPosition = -0.5
+        label.addChild(shadow)
+        let x = min(250, max(110, point.x))
+        let y = min(size.height - 150, max(60, point.y + 36))
+        label.position = CGPoint(x: x, y: y)
+        label.zPosition = 40
+        label.alpha = 0
+        fxHigh.addChild(label)
+        label.run(SKAction.sequence([SKAction.fadeIn(withDuration: 0.15),
+                                     SKAction.wait(forDuration: 1.9),
+                                     SKAction.fadeOut(withDuration: 0.4),
+                                     SKAction.removeFromParent()]))
     }
 
     // MARK: Field layout and ambience
@@ -423,6 +567,8 @@ final class GameScene: SKScene {
     private func syncOrbs(_ model: GameModel) {
         let orbs = model.core.orbs
         let newest = model.core.round
+        let emphasize = model.emphasizeNewLayer
+        let hopping = !hops.isEmpty
         var seen = Set<Int>()
         seen.reserveCapacity(orbs.count)
         for orb in orbs {
@@ -431,11 +577,28 @@ final class GameScene: SKScene {
             if let existing = orbNodes[orb.id] {
                 node = existing
             } else {
-                node = makeOrbNode(orb, newest: newest)
+                node = makeOrbNode(orb, newest: newest, emphasize: emphasize)
                 orbNodes[orb.id] = node
                 orbLayer.addChild(node)
             }
-            node.position = CGPoint(x: CGFloat(orb.x), y: CGFloat(orb.y))
+            var pos = CGPoint(x: CGFloat(orb.x), y: CGFloat(orb.y))
+            if hopping, var hop = hops[orb.id] {
+                // Splitter children burst out of the parent's centre with a short hop.
+                let t = 1.0 - Double(hop.frames) / Double(hopFrames)
+                let ease = 1.0 - (1.0 - t) * (1.0 - t)
+                pos.x += hop.dx * CGFloat(1.0 - ease)
+                pos.y += CGFloat(14.0 * sin(t * Double.pi))
+                hop.frames -= 1
+                if hop.frames <= 0 {
+                    hops.removeValue(forKey: orb.id)
+                } else {
+                    hops[orb.id] = hop
+                }
+            }
+            node.position = pos
+        }
+        if hopping && hops.count > 64 {
+            hops.removeAll()
         }
         if orbNodes.count > seen.count {
             var gone: [Int] = []
@@ -456,7 +619,7 @@ final class GameScene: SKScene {
 
     /// Three sprites per orb: additive glow (with a faint upward tail) under a
     /// shaded disc, with a small specular highlight on top.
-    private func makeOrbNode(_ orb: Orb, newest: Int) -> SKSpriteNode {
+    private func makeOrbNode(_ orb: Orb, newest: Int, emphasize: Bool) -> SKSpriteNode {
         let d = CGFloat(orb.radius * 2)
         let color = orbColor(orb, newest: newest)
         let isNewest = orb.layer >= newest
@@ -498,6 +661,17 @@ final class GameScene: SKScene {
         if orb.isChild {
             node.alpha = 0.92
         }
+        if emphasize && isNewest && !orb.isChild && orb.layer > 1 {
+            // "New orbs are the bright ones": a halo that pulses a few times, then goes.
+            let halo = SKSpriteNode(texture: tex.thinRing)
+            halo.size = CGSize(width: d * 1.5, height: d * 1.5)
+            halo.color = Palette.mixUI(color, SKColor.white, 0.4)
+            halo.colorBlendFactor = 1
+            halo.alpha = 0.9
+            halo.zPosition = 2
+            node.addChild(halo)
+            halo.run(act.newOrbHalo)
+        }
 
         node.setScale(0.6)
         node.run(act.spawnPop)
@@ -507,15 +681,28 @@ final class GameScene: SKScene {
     // MARK: Events
 
     private func handle(_ events: [GameEvent], newest: Int) {
+        guard !events.isEmpty, let model = model else { return }
         var liveChainPops = 0
         var echoChainPops = 0
+        let liveGainLevel = model.core.level(of: .liveGain)
+        let echoGainLevel = model.core.level(of: .echoGain)
+        let reachScale = CGFloat(model.core.echoReach / Tuning.echoReach)
+        var calloutKind: CardKind? = model.tutorialCalloutKind
         for event in events {
+            if let kind = calloutKind, calloutMatches(kind, event) {
+                calloutKind = nil
+                model.tutorialCalloutFired()
+            }
             switch event {
-            case .orbSpawned(_):
-                break // nodes are created by syncOrbs
+            case .orbSpawned(let orb):
+                // Nodes are created by syncOrbs; splitter children hop out of the parent.
+                if orb.isChild {
+                    hops[orb.id] = EncoreSceneHop(dx: lastPopX - CGFloat(orb.x), frames: hopFrames)
+                }
 
             case .tap(x: let x, y: let y, source: let source, hit: let hit):
-                showTap(at: CGPoint(x: CGFloat(x), y: CGFloat(y)), source: source, hit: hit)
+                showTap(at: CGPoint(x: CGFloat(x), y: CGFloat(y)), source: source, hit: hit,
+                        liveGold: liveGainLevel > 0, reachScale: reachScale, echoBright: echoGainLevel > 0)
 
             case .tapRefused(x: let x, y: let y):
                 showRefused(at: CGPoint(x: CGFloat(x), y: CGFloat(y)))
@@ -523,7 +710,28 @@ final class GameScene: SKScene {
                 Haptics.shared.refuse()
 
             case .orbPopped(orb: let orb, source: let source, points: let points, combo: let combo, byBlast: let byBlast):
-                showPop(orb, newest: newest, points: points, combo: combo, source: source, byBlast: byBlast)
+                lastPopX = CGFloat(orb.x)
+                var gainTag = 0
+                switch source {
+                case .live:
+                    gainTag = liveGainLevel > 0 ? 1 + 2 * liveGainLevel : 0
+                    if newest == 1 {
+                        model.raiseHint(.fillBar)
+                    }
+                case .echo(round: let r):
+                    gainTag = echoGainLevel > 0 ? 1 + echoGainLevel : 0
+                    if r >= 1 && r <= echoBlinkFrames.count {
+                        echoBlinkFrames[r - 1] = 10
+                    }
+                    let spot = CGPoint(x: CGFloat(orb.x), y: CGFloat(orb.y))
+                    if model.tutorialWantsEchoPop {
+                        let v = viewSpot(spot, radius: CGFloat(orb.radius) + 14)
+                        model.tutorialEchoPopped(viewPoint: v.0, viewRadius: v.1, echoRound: r)
+                    } else if model.consumeHint(.echoPop) {
+                        showEchoNote(at: spot, round: r)
+                    }
+                }
+                showPop(orb, newest: newest, points: points, combo: combo, source: source, byBlast: byBlast, gainTag: gainTag)
                 if combo >= 3 {
                     comboFrames = comboShowFrames
                     comboGlowLevel = min(0.5, comboGlowLevel + 0.025)
@@ -563,6 +771,7 @@ final class GameScene: SKScene {
                 showLeak(orb)
                 SoundEngine.shared.leak()
                 Haptics.shared.leak()
+                model.raiseHint(.leak)
             }
         }
         // Screen shake: the player's own blasts (see showBlast) and big chains only.
@@ -644,24 +853,30 @@ final class GameScene: SKScene {
         }
     }
 
-    private func showTap(at point: CGPoint, source: TapSource, hit: Bool) {
+    /// `liveGold`: Live Gain owned, your ring turns gold. `reachScale`: echo reach over the
+    /// base reach (Wide Echoes draws the ghost larger per level). `echoBright`: Echo Gain owned.
+    private func showTap(at point: CGPoint, source: TapSource, hit: Bool,
+                         liveGold: Bool, reachScale: CGFloat, echoBright: Bool) {
         switch source {
         case .live:
-            // Crisp white ring with a short ripple.
+            // Crisp white ring with a short ripple (gold with Live Gain).
+            let c = liveGold ? Palette.goldUI : Palette.liveTapUI
             addFX(tex.thinRing, to: fxHigh, at: point, size: CGSize(width: 46, height: 46),
-                  color: Palette.liveTapUI, alpha: 1.0, scale: 0.4, additive: false,
+                  color: c, alpha: 1.0, scale: 0.4, additive: false,
                   action: act.liveTapRing, essential: true)
             addFX(tex.thinRing, to: fxHigh, at: point, size: CGSize(width: 46, height: 46),
-                  color: Palette.liveTapUI, alpha: 0.4, scale: 0.6, additive: false,
+                  color: c, alpha: 0.4, scale: 0.6, additive: false,
                   action: act.liveTapRipple, essential: false)
         case .echo(round: let r):
             // A ghost touch: soft disc and ring in the echo's colour, under the orbs.
             let c = Palette.echoUIColor(round: r)
-            addFX(tex.glow, to: fxLow, at: point, size: CGSize(width: 52, height: 52),
-                  color: c, alpha: hit ? 0.38 : 0.14, scale: 0.5, additive: true,
+            let k = max(1, reachScale)
+            let boost: CGFloat = echoBright ? 1.5 : 1.0
+            addFX(tex.glow, to: fxLow, at: point, size: CGSize(width: 52 * k, height: 52 * k),
+                  color: c, alpha: min(0.85, (hit ? 0.38 : 0.14) * boost), scale: 0.5, additive: true,
                   action: act.ghostBloom, essential: false)
-            addFX(tex.ring, to: fxLow, at: point, size: CGSize(width: 40, height: 40),
-                  color: c, alpha: hit ? 0.6 : 0.24, scale: 0.55, additive: false,
+            addFX(tex.ring, to: fxLow, at: point, size: CGSize(width: 40 * k, height: 40 * k),
+                  color: c, alpha: min(0.95, (hit ? 0.6 : 0.24) * boost), scale: 0.55, additive: false,
                   action: act.ghostRing, essential: false)
         }
     }
@@ -672,7 +887,8 @@ final class GameScene: SKScene {
               action: act.refuse, essential: true)
     }
 
-    private func showPop(_ orb: Orb, newest: Int, points: Int, combo: Int, source: TapSource, byBlast: Bool) {
+    /// `gainTag`: the Live Gain / Echo Gain multiplier to tag the "+N" with, 0 for none.
+    private func showPop(_ orb: Orb, newest: Int, points: Int, combo: Int, source: TapSource, byBlast: Bool, gainTag: Int) {
         // Drop the orb's node now so the pop reads instantly.
         if let node = orbNodes.removeValue(forKey: orb.id) {
             node.removeFromParent()
@@ -715,7 +931,8 @@ final class GameScene: SKScene {
             blastLabels += 1
         }
         let text = "+\(points)"
-        let fontSize: CGFloat = isLive ? 20 + 1.3 * CGFloat(min(max(combo, 1), 10) - 1) : 15
+        let baseSize: CGFloat = isLive ? 20 + 1.3 * CGFloat(min(max(combo, 1), 10) - 1) : 15
+        let fontSize: CGFloat = gainTag > 0 ? baseSize + (isLive ? 5 : 2) : baseSize
         let label = SKLabelNode(fontNamed: "AvenirNext-Heavy")
         label.text = text
         label.fontSize = fontSize
@@ -737,6 +954,19 @@ final class GameScene: SKScene {
         shadow.position = CGPoint(x: 1.2, y: -1.8)
         shadow.zPosition = -0.5
         label.addChild(shadow)
+
+        if gainTag > 0 {
+            // Small "×3" tag to the right of the number, so the gain card is visible.
+            let tag = SKLabelNode(fontNamed: "AvenirNext-Heavy")
+            tag.text = "×\(gainTag)"
+            tag.fontSize = max(11, fontSize * 0.55)
+            tag.fontColor = isLive ? Palette.goldUI : color
+            tag.verticalAlignmentMode = .center
+            tag.horizontalAlignmentMode = .left
+            tag.position = CGPoint(x: CGFloat(text.count) * fontSize * 0.31 + 2, y: fontSize * 0.32)
+            tag.zPosition = 0.5
+            label.addChild(tag)
+        }
 
         let lx = min(340, max(20, CGFloat(orb.x)))
         label.position = CGPoint(x: lx, y: CGFloat(orb.y + orb.radius * 0.6))
