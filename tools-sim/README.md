@@ -1,0 +1,66 @@
+# Encore headless simulator
+
+Python 3 (standard library only) port of `ios/App/Tuning.swift` + `ios/App/GameCore.swift`, plus bot
+players, so difficulty and power-up balance can be measured instead of guessed.
+
+| File | What it is |
+|---|---|
+| `core.py` | Port of `Tuning`, `SeededRNG`, `GameCore`, cards, plus `self_check()` (port of `encoreCoreSelfCheck`) and `determinism_test()`. `python core.py` runs all checks. |
+| `bots.py` | `careless`, `average`, `expert` bots and the card policies `first`, `random`, `greedy`. |
+| `run_sim.py` | Runs N games per (bot, policy) in parallel (multiprocessing), writes `report.md`. |
+| `what_if.py` | Optional: monkeypatches `Tuning` in memory (never touches game files) to try tuning variants. |
+| `report.md` | Output of the last full run. |
+
+## Run
+
+    python core.py                      # splitmix64 vector + self_check + determinism test
+    python run_sim.py                   # N=400 per configuration, ~90 s on 12 cores
+    python run_sim.py --n 100 --procs 4 # smaller / fewer processes
+    python what_if.py 60                # tuning variants, 60 games per bot, single process (~1.5 min)
+
+Field height is 780. The same game seeds are used for every configuration. A run stops (and is
+marked "capped") if it clears `--max-rounds` (default 30); no run came near that.
+
+## Conventions
+
+- Names are snake_case versions of the Swift names (`live_tap`, `begin_next_round`, `card_offer`,
+  `tap_budget`, `echo_reach`, ...). `GameCore.step()` / `live_tap()` return lists of event tuples
+  (`('orbPopped', orb_tuple, source, points, combo, by_blast)` etc.; see `core.py` docstring).
+- Every 64-bit operation is masked; `Double` expressions keep the Swift operation order.
+- Bots call `act(core)` once per tick before `core.step()`, matching the real app where a live
+  tap recorded at tick t lands after `step(t-1)` and before `step(t)`.
+
+## Fidelity
+
+Faithful (read line by line against the Swift): SplitMix64 and `int(in:)` (checked against the
+reference vector for seed 0), `encoreMix`, layer generation (incl. `fieldHeight.bitPattern`,
+stratified spawn ticks, re-rolls), golden roll, notes, step order (echoes, spawn, move, leak, tick),
+tap resolution (nearest orb within radius+reach), popping, combo window, scoring, blast/aftershock
+frontier, splitter children and immunity, round end, `offersCard`, `card_offer` (first-offer Blast
+and category preference, seeded slot swap), `begin_next_round` validation against the offer,
+`restart_round`.
+
+Not verified against a real Swift run (no Swift toolchain here), so treat as "believed identical":
+- `pow(1.7, n)` comes from the Windows C library, Swift's from Apple's libm; a 1-ulp difference
+  could only matter if 3.5*1.7^n sat exactly on an integer (it does not for any round used).
+- Python `list.sort` with a key replaces Swift's closure sort; the keys are total orders
+  (`spawnTick, layer, id` and `dist, id`), so results are identical.
+- Event payloads are tuples/snapshots instead of Swift value types; not byte-compatible traces.
+- The Swift self-check only runs under DEBUG; the port passes it, but that proves internal
+  consistency, not equality with Swift output. There is no recorded Swift trace to diff against.
+
+The bots are a model, not the game: reaction time, aim noise, ignoring orbs, retry behaviour and the
+expert's echo-peeking (ignores that an echo tap hits only the nearest orb, and ignores blast
+side effects) are my approximations of the brief. Real players may differ a lot, especially in
+round 1-3 where early losses are mostly down to the human.
+
+## Re-checking the port when the Swift core changes
+
+1. Diff `GameCore.swift` / `Tuning.swift` against the last version this port was made from and
+   update `core.py` function by function (same names, same operation order).
+2. `python core.py`; all three lines must say ok/PASS. Update the numbers in `self_check()` if the
+   Swift self-check changed.
+3. Best proof: on a Mac or in CI, print a trace (e.g. the event list and `history` of the self-check
+   run, seed `0xE4C02E0012345678`, field 720) from Swift and diff it against
+   `core.py`'s trace (`self_check` builds the same trace strings; adapt the formatting).
+4. Re-run `python run_sim.py` and compare `report.md` with the old one.
