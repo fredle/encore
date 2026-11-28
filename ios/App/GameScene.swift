@@ -16,6 +16,18 @@ final class GameScene: SKScene {
     private let maxBurstSoundsPerBatch: Int = 2
     private let comboShowFrames: Int = 50
 
+    /// Hard cap on live effect sprites (labels are capped separately).
+    private let maxFX: Int = 120
+    /// Above this, optional effects (echo pops, chain sparks, ghosts) are skipped.
+    private let softFX: Int = 90
+    private let maxSparksPerFrame: Int = 40
+    private let fieldWidth: CGFloat = 360
+    /// Height of the band at the top the HUD and Dynamic Island partly cover.
+    private let topShadeHeight: CGFloat = 120
+    private let newGlowAlpha: CGFloat = 0.55
+    private let oldGlowAlpha: CGFloat = 0.32
+    private let goldGlowAlpha: CGFloat = 0.8
+
     private var lastTime: TimeInterval = 0
     private var accumulator: TimeInterval = 0
     private var echoPlucks: Int = 0
@@ -23,54 +35,60 @@ final class GameScene: SKScene {
     private var blastLabels: Int = 0
     private var burstSounds: Int = 0
     private var comboFrames: Int = 0
+    private var sparksThisFrame: Int = 0
+    private var shownRound: Int = 0
+    private var clearFlashed: Bool = false
+    private var floorMet: Bool = false
+    private var comboGlowLevel: CGFloat = 0
+    private var shake: FXShake = FXShake()
 
+    private let tex: FXTextures
+    private let act: FXActions
+
+    /// Everything that shakes: floor, effects and orbs. The backdrop stays put.
+    private let world: SKNode
     private let orbLayer: SKNode
-    private let fxLayer: SKNode
+    /// Effects drawn under the orbs (glows, rings, ghosts, flashes).
+    private let fxLow: SKNode
+    /// Effects drawn over the orbs (sparks, live tap rings, labels).
+    private let fxHigh: SKNode
     private var orbNodes: [Int: SKSpriteNode] = [:]
     private var labels: [SKLabelNode] = []
+    private var fxNodes: [SKNode] = []
 
-    private let discTexture: SKTexture
-    private let ringTexture: SKTexture
-    private let bottomLine: SKSpriteNode
+    private let backdrop: SKSpriteNode
+    private let comboGlow: SKSpriteNode
+    private let starLayer: SKNode
+    private var stars: [SKSpriteNode] = []
+    private var starSpeeds: [CGFloat] = []
+    private let vignette: SKSpriteNode
+    private let topShade: SKSpriteNode
+    private let arrivalGlow: SKSpriteNode
+    private let floorBand: SKSpriteNode
+    private let floorLine: SKSpriteNode
     private let leakFlash: SKSpriteNode
-
-    private let tapRingAction: SKAction
-    private let popRingAction: SKAction
-    private let blastAction: SKAction
-    private let labelAction: SKAction
-    private let refuseAction: SKAction
-    private let leakFlashAction: SKAction
-    private let leakMarkAction: SKAction
+    private let fieldFlash: SKSpriteNode
 
     init(fieldHeight: Double) {
-        discTexture = GameScene.makeDiscTexture()
-        ringTexture = GameScene.makeRingTexture()
+        let t = FXTextures()
+        tex = t
+        act = FXActions(newLayerGlowAlpha: 0.55)
+
+        world = SKNode()
         orbLayer = SKNode()
-        fxLayer = SKNode()
-        bottomLine = SKSpriteNode(color: Palette.leakLineUI, size: CGSize(width: 360, height: 2))
-        leakFlash = SKSpriteNode(color: Palette.dangerUI, size: CGSize(width: 360, height: 8))
+        fxLow = SKNode()
+        fxHigh = SKNode()
+        starLayer = SKNode()
 
-        tapRingAction = GameScene.growAndFade(scaleTo: 1.0, duration: 0.25)
-        popRingAction = GameScene.growAndFade(scaleTo: 1.9, duration: 0.22)
-        blastAction = GameScene.growAndFade(scaleTo: 1.0, duration: 0.32)
-        leakMarkAction = GameScene.growAndFade(scaleTo: 2.2, duration: 0.35)
-
-        let rise = SKAction.moveBy(x: 0, y: 38, duration: 0.6)
-        rise.timingMode = .easeOut
-        let labelFade = SKAction.sequence([SKAction.wait(forDuration: 0.3),
-                                           SKAction.fadeOut(withDuration: 0.3)])
-        labelAction = SKAction.sequence([SKAction.group([rise, labelFade]),
-                                         SKAction.removeFromParent()])
-
-        let shake = SKAction.sequence([SKAction.moveBy(x: 6, y: 0, duration: 0.04),
-                                       SKAction.moveBy(x: -12, y: 0, duration: 0.08),
-                                       SKAction.moveBy(x: 6, y: 0, duration: 0.04)])
-        let crossFade = SKAction.sequence([SKAction.wait(forDuration: 0.15),
-                                           SKAction.fadeOut(withDuration: 0.2)])
-        refuseAction = SKAction.sequence([SKAction.group([shake, crossFade]),
-                                          SKAction.removeFromParent()])
-
-        leakFlashAction = SKAction.fadeOut(withDuration: 0.4)
+        backdrop = SKSpriteNode(texture: t.backdrop)
+        comboGlow = SKSpriteNode(texture: t.glow)
+        vignette = SKSpriteNode(texture: t.vignette)
+        topShade = SKSpriteNode(texture: t.fadeDown)
+        arrivalGlow = SKSpriteNode(texture: t.glow)
+        floorBand = SKSpriteNode(texture: t.fadeUp)
+        floorLine = SKSpriteNode(color: Palette.floorUI, size: CGSize(width: 384, height: 1.5))
+        leakFlash = SKSpriteNode(texture: t.fadeUp)
+        fieldFlash = SKSpriteNode(color: SKColor.white, size: CGSize(width: 360, height: CGFloat(fieldHeight)))
 
         super.init(size: CGSize(width: 360, height: CGFloat(fieldHeight)))
 
@@ -79,21 +97,77 @@ final class GameScene: SKScene {
         backgroundColor = Palette.backgroundUI
         isUserInteractionEnabled = true
 
-        bottomLine.anchorPoint = CGPoint(x: 0, y: 0)
-        bottomLine.position = CGPoint(x: 0, y: 0)
-        bottomLine.zPosition = 1
-        addChild(bottomLine)
+        // Backdrop (does not shake).
+        backdrop.zPosition = -100
+        addChild(backdrop)
 
-        leakFlash.anchorPoint = CGPoint(x: 0, y: 0)
-        leakFlash.position = CGPoint(x: 0, y: 0)
+        comboGlow.color = Palette.comboGlowUI
+        comboGlow.colorBlendFactor = 1
+        comboGlow.blendMode = .add
+        comboGlow.alpha = 0
+        comboGlow.zPosition = -95
+        addChild(comboGlow)
+
+        starLayer.zPosition = -90
+        addChild(starLayer)
+        makeStars()
+
+        // The vignette darkens only the backdrop, never the orbs.
+        vignette.zPosition = -85
+        addChild(vignette)
+
+        // World (shakes).
+        addChild(world)
+
+        floorBand.anchorPoint = CGPoint(x: 0.5, y: 0)
+        floorBand.color = Palette.floorUI
+        floorBand.colorBlendFactor = 1
+        floorBand.blendMode = .add
+        floorBand.alpha = 0.6
+        floorBand.zPosition = 1
+        world.addChild(floorBand)
+        floorBand.run(act.floorBreath, withKey: "breath")
+
+        floorLine.anchorPoint = CGPoint(x: 0.5, y: 0)
+        floorLine.alpha = 0.85
+        floorLine.blendMode = .add
+        floorLine.zPosition = 2
+        world.addChild(floorLine)
+
+        leakFlash.anchorPoint = CGPoint(x: 0.5, y: 0)
+        leakFlash.color = Palette.dangerUI
+        leakFlash.colorBlendFactor = 1
+        leakFlash.blendMode = .add
         leakFlash.alpha = 0
-        leakFlash.zPosition = 2
-        addChild(leakFlash)
+        leakFlash.zPosition = 3
+        world.addChild(leakFlash)
 
-        orbLayer.zPosition = 10
-        addChild(orbLayer)
-        fxLayer.zPosition = 20
-        addChild(fxLayer)
+        fxLow.zPosition = 5
+        world.addChild(fxLow)
+        orbLayer.zPosition = 10          // orb glows at 9, discs at 10, highlights at 11
+        world.addChild(orbLayer)
+        fxHigh.zPosition = 20            // sparks and tap rings at 20, labels at 40
+        world.addChild(fxHigh)
+
+        // Overlays (do not shake). Orbs entering at the top read as arriving
+        // out of the dark rather than hidden under the HUD.
+        topShade.anchorPoint = CGPoint(x: 0.5, y: 1)
+        topShade.alpha = 0.7
+        topShade.zPosition = 30
+        addChild(topShade)
+
+        arrivalGlow.colorBlendFactor = 1
+        arrivalGlow.blendMode = .add
+        arrivalGlow.alpha = 0
+        arrivalGlow.zPosition = 31
+        addChild(arrivalGlow)
+
+        fieldFlash.blendMode = .add
+        fieldFlash.alpha = 0
+        fieldFlash.zPosition = 50
+        addChild(fieldFlash)
+
+        layoutField()
     }
 
     required init?(coder aDecoder: NSCoder) {
@@ -109,6 +183,7 @@ final class GameScene: SKScene {
 
     func prepareForRun(fieldHeight: Double) {
         size = CGSize(width: 360, height: CGFloat(fieldHeight))
+        layoutField()
         clearField()
     }
 
@@ -120,10 +195,23 @@ final class GameScene: SKScene {
 
     func clearField() {
         clearOrbs()
-        fxLayer.removeAllChildren()
+        fxLow.removeAllChildren()
+        fxHigh.removeAllChildren()
+        fxNodes.removeAll()
         labels.removeAll()
         leakFlash.removeAllActions()
         leakFlash.alpha = 0
+        fieldFlash.removeAllActions()
+        fieldFlash.alpha = 0
+        arrivalGlow.removeAllActions()
+        arrivalGlow.alpha = 0
+        shake.reset()
+        world.position = CGPoint.zero
+        shownRound = 0
+        clearFlashed = false
+        setFloor(met: false, animated: false)
+        comboGlowLevel = 0
+        comboGlow.alpha = 0
         accumulator = 0
         lastTime = 0
         comboFrames = 0
@@ -134,9 +222,17 @@ final class GameScene: SKScene {
     override func update(_ currentTime: TimeInterval) {
         let previous = lastTime
         lastTime = currentTime
+
+        var frameDt: CGFloat = previous > 0 ? CGFloat(currentTime - previous) : 0
+        if frameDt < 0 { frameDt = 0 }
+        if frameDt > 0.1 { frameDt = 0.1 }
+        driftStars(frameDt)
+        world.position = shake.nextOffset()
+
         guard let model = model else { return }
 
         blastLabels = 0
+        sparksThisFrame = 0
         if comboFrames > 0 { comboFrames -= 1 }
 
         if model.canStep {
@@ -162,6 +258,7 @@ final class GameScene: SKScene {
         }
 
         syncOrbs(model)
+        updateAmbience(model)
         model.refreshHUD(shownCombo: comboFrames > 0 ? model.core.combo : 0)
 
         if model.core.phase != .playing {
@@ -177,6 +274,147 @@ final class GameScene: SKScene {
             let p = touch.location(in: self)
             let events = model.core.liveTap(x: Double(p.x), y: Double(p.y))
             handle(events, newest: model.core.round)
+        }
+    }
+
+    // MARK: Field layout and ambience
+
+    private func layoutField() {
+        let w = fieldWidth
+        let h = size.height
+        let cx = w / 2
+
+        backdrop.size = CGSize(width: w + 32, height: h + 32)
+        backdrop.position = CGPoint(x: cx, y: h / 2)
+
+        comboGlow.size = CGSize(width: w * 1.7, height: h * 0.9)
+        comboGlow.position = CGPoint(x: cx, y: 0)
+
+        vignette.size = CGSize(width: w, height: h)
+        vignette.position = CGPoint(x: cx, y: h / 2)
+
+        topShade.size = CGSize(width: w + 32, height: topShadeHeight)
+        topShade.position = CGPoint(x: cx, y: h)
+
+        arrivalGlow.size = CGSize(width: w * 1.4, height: 170)
+        arrivalGlow.position = CGPoint(x: cx, y: h)
+
+        floorBand.size = CGSize(width: w + 32, height: 34)
+        floorBand.position = CGPoint(x: cx, y: 0)
+        floorLine.size = CGSize(width: w + 32, height: 1.5)
+        floorLine.position = CGPoint(x: cx, y: 0)
+        leakFlash.size = CGSize(width: w + 32, height: 70)
+        leakFlash.position = CGPoint(x: cx, y: 0)
+
+        fieldFlash.size = CGSize(width: w + 32, height: h + 32)
+        fieldFlash.position = CGPoint(x: cx, y: h / 2)
+
+        for star in stars where star.position.y > h + 4 {
+            star.position.y = CGFloat.random(in: 0...h)
+        }
+    }
+
+    /// Two sparse layers of dim dots drifting down at different speeds.
+    private func makeStars() {
+        let h = size.height
+        for i in 0..<40 {
+            let near = i >= 26
+            let star = SKSpriteNode(texture: tex.dot)
+            let d: CGFloat = near ? CGFloat.random(in: 2.6...3.6) : CGFloat.random(in: 1.6...2.4)
+            star.size = CGSize(width: d, height: d)
+            star.color = Palette.starUI
+            star.colorBlendFactor = 1
+            star.blendMode = .add
+            star.alpha = near ? CGFloat.random(in: 0.3...0.55) : CGFloat.random(in: 0.18...0.36)
+            star.position = CGPoint(x: CGFloat.random(in: 0...fieldWidth), y: CGFloat.random(in: 0...h))
+            starLayer.addChild(star)
+            stars.append(star)
+            starSpeeds.append(near ? CGFloat.random(in: 11...16) : CGFloat.random(in: 4...7))
+        }
+    }
+
+    private func driftStars(_ dt: CGFloat) {
+        guard dt > 0 else { return }
+        let h = size.height
+        for i in 0..<stars.count {
+            let star = stars[i]
+            var y = star.position.y - starSpeeds[i] * dt
+            if y < -4 {
+                y += h + 8
+                star.position.x = CGFloat.random(in: 0...fieldWidth)
+            }
+            star.position.y = y
+        }
+    }
+
+    private func updateAmbience(_ model: GameModel) {
+        let core = model.core
+        let onField = model.screen == .playing
+
+        // Round start: the new layer's colour washes in from the top.
+        if onField && core.phase == .playing && core.round != shownRound {
+            shownRound = core.round
+            clearFlashed = false
+            let c = Palette.layerUIColor(core.round, newest: core.round)
+            arrivalGlow.removeAllActions()
+            arrivalGlow.color = c
+            arrivalGlow.alpha = 0.6
+            arrivalGlow.run(act.arrivalFade)
+            flashField(color: c, alpha: 0.1)
+        }
+
+        // Round cleared: one bright flash.
+        var cleared = false
+        switch core.phase {
+        case .roundCleared(offersCard: _):
+            cleared = true
+        default:
+            cleared = false
+        }
+        if onField && cleared && !clearFlashed {
+            clearFlashed = true
+            let c = Palette.mixUI(Palette.layerUIColor(core.round, newest: core.round), SKColor.white, 0.55)
+            flashField(color: c, alpha: 0.3)
+        }
+
+        // Floor turns calm once the quota is met.
+        let met = onField && core.roundScore >= core.quota
+        if met != floorMet {
+            setFloor(met: met, animated: true)
+        }
+
+        // Background glow follows the combo.
+        let combo = model.canStep ? core.combo : 0
+        var target: CGFloat = 0
+        if combo >= 2 {
+            target = min(0.4, 0.05 + 0.035 * CGFloat(min(combo, 10)))
+        }
+        comboGlowLevel += (target - comboGlowLevel) * 0.08
+        if comboGlowLevel < 0.003 { comboGlowLevel = 0 }
+        comboGlow.alpha = comboGlowLevel
+    }
+
+    private func flashField(color: SKColor, alpha: CGFloat) {
+        fieldFlash.removeAllActions()
+        fieldFlash.color = color
+        fieldFlash.alpha = alpha
+        fieldFlash.run(act.fieldFlashFade)
+    }
+
+    private func setFloor(met: Bool, animated: Bool) {
+        floorMet = met
+        let c = met ? Palette.floorMetUI : Palette.floorUI
+        floorBand.removeAction(forKey: "tint")
+        floorLine.color = c
+        if animated {
+            floorBand.run(SKAction.colorize(with: c, colorBlendFactor: 1, duration: 0.5), withKey: "tint")
+            if met {
+                addFX(tex.glow, to: fxLow, at: CGPoint(x: fieldWidth / 2, y: 3),
+                      size: CGSize(width: 60, height: 16), color: c, alpha: 0.9, scale: 1,
+                      additive: true, action: act.floorCheer, essential: true)
+            }
+        } else {
+            floorBand.color = c
         }
     }
 
@@ -216,36 +454,68 @@ final class GameScene: SKScene {
         return orb.isGolden ? Palette.goldUI : Palette.layerUIColor(orb.layer, newest: newest)
     }
 
+    /// Three sprites per orb: additive glow (with a faint upward tail) under a
+    /// shaded disc, with a small specular highlight on top.
     private func makeOrbNode(_ orb: Orb, newest: Int) -> SKSpriteNode {
         let d = CGFloat(orb.radius * 2)
-        let node = SKSpriteNode(texture: discTexture)
+        let color = orbColor(orb, newest: newest)
+        let isNewest = orb.layer >= newest
+
+        let node = SKSpriteNode(texture: tex.disc)
         node.size = CGSize(width: d, height: d)
-        node.color = orbColor(orb, newest: newest)
+        node.color = color
         node.colorBlendFactor = 1
-        if orb.isChild {
-            node.alpha = 0.85
-        }
+
+        let glow = SKSpriteNode(texture: tex.orbGlow)
+        let gw: CGFloat = d * (orb.isGolden ? 2.6 : 2.2)
+        glow.anchorPoint = tex.orbGlowAnchor
+        glow.size = CGSize(width: gw, height: gw * tex.orbGlowAspect)
+        glow.color = orb.isGolden ? Palette.goldGlowUI : color
+        glow.colorBlendFactor = 1
+        glow.blendMode = .add
+        glow.zPosition = -1
+        node.addChild(glow)
+
+        let shine = SKSpriteNode(texture: tex.highlight)
+        shine.size = CGSize(width: d * 0.46, height: d * 0.3)
+        shine.position = CGPoint(x: -d * 0.16, y: d * 0.22)
+        shine.zRotation = 0.7
+        shine.alpha = orb.isChild ? 0.45 : 0.6
+        shine.zPosition = 1
+        node.addChild(shine)
+
         if orb.isGolden {
-            let halo = SKSpriteNode(texture: ringTexture)
-            halo.size = CGSize(width: d * 1.3, height: d * 1.3)
-            halo.color = Palette.goldUI
-            halo.colorBlendFactor = 1
-            halo.alpha = 0.8
-            node.addChild(halo)
+            glow.alpha = goldGlowAlpha
+            glow.run(act.goldShimmer)
+            shine.run(act.goldTwinkle)
+        } else if isNewest && !orb.isChild {
+            // The newest layer arrives brighter and settles.
+            glow.alpha = 1.0
+            glow.run(act.newLayerGlowSettle)
+        } else {
+            glow.alpha = isNewest ? newGlowAlpha : oldGlowAlpha
         }
+        if orb.isChild {
+            node.alpha = 0.92
+        }
+
+        node.setScale(0.6)
+        node.run(act.spawnPop)
         return node
     }
 
     // MARK: Events
 
     private func handle(_ events: [GameEvent], newest: Int) {
+        var liveChainPops = 0
+        var echoChainPops = 0
         for event in events {
             switch event {
             case .orbSpawned(_):
                 break // nodes are created by syncOrbs
 
-            case .tap(x: let x, y: let y, source: let source, hit: _):
-                showTapRing(at: CGPoint(x: CGFloat(x), y: CGFloat(y)), source: source)
+            case .tap(x: let x, y: let y, source: let source, hit: let hit):
+                showTap(at: CGPoint(x: CGFloat(x), y: CGFloat(y)), source: source, hit: hit)
 
             case .tapRefused(x: let x, y: let y):
                 showRefused(at: CGPoint(x: CGFloat(x), y: CGFloat(y)))
@@ -253,11 +523,15 @@ final class GameScene: SKScene {
                 Haptics.shared.refuse()
 
             case .orbPopped(orb: let orb, source: let source, points: let points, combo: let combo, byBlast: let byBlast):
-                showPop(orb, newest: newest, points: points, source: source, byBlast: byBlast)
-                if combo >= 3 { comboFrames = comboShowFrames }
+                showPop(orb, newest: newest, points: points, combo: combo, source: source, byBlast: byBlast)
+                if combo >= 3 {
+                    comboFrames = comboShowFrames
+                    comboGlowLevel = min(0.5, comboGlowLevel + 0.025)
+                }
                 let pan = Float(orb.x / 180 - 1)
                 switch source {
                 case .live:
+                    if byBlast { liveChainPops += 1 }
                     if livePlucks < maxLivePlucksPerBatch {
                         livePlucks += 1
                         SoundEngine.shared.pluck(degree: orb.note, volume: 0.9, pan: pan)
@@ -266,6 +540,7 @@ final class GameScene: SKScene {
                         Haptics.shared.pop(combo: combo)
                     }
                 case .echo(round: _):
+                    if byBlast { echoChainPops += 1 }
                     if echoPlucks < maxEchoPlucksPerTick {
                         echoPlucks += 1
                         SoundEngine.shared.pluck(degree: orb.note, volume: 0.45, pan: pan)
@@ -290,22 +565,74 @@ final class GameScene: SKScene {
                 Haptics.shared.leak()
             }
         }
+        // Screen shake: the player's own blasts (see showBlast) and big chains only.
+        if liveChainPops >= 3 {
+            shake.add(min(6, 2.0 + 0.4 * CGFloat(liveChainPops)))
+        }
+        if echoChainPops >= 6 {
+            shake.add(min(3, 1.0 + 0.2 * CGFloat(echoChainPops)))
+        }
     }
 
     // MARK: Effects
 
-    private func addEffect(texture: SKTexture, at point: CGPoint, diameter: CGFloat,
-                           color: SKColor, alpha: CGFloat, startScale: CGFloat,
-                           action: SKAction) {
+    /// Makes room for one effect node. Optional effects are refused once the
+    /// field is busy; essential ones evict the oldest effect at the hard cap.
+    private func reserveFX(essential: Bool) -> Bool {
+        if fxNodes.count >= softFX {
+            fxNodes.removeAll { $0.parent == nil }
+        }
+        if !essential && fxNodes.count >= softFX { return false }
+        if fxNodes.count >= maxFX {
+            let oldest = fxNodes.removeFirst()
+            oldest.removeAllActions()
+            oldest.removeFromParent()
+        }
+        return true
+    }
+
+    @discardableResult
+    private func addFX(_ texture: SKTexture, to layer: SKNode, at point: CGPoint, size: CGSize,
+                       color: SKColor, alpha: CGFloat, scale: CGFloat, additive: Bool,
+                       action: SKAction, essential: Bool) -> SKSpriteNode? {
+        guard reserveFX(essential: essential) else { return nil }
         let node = SKSpriteNode(texture: texture)
-        node.size = CGSize(width: diameter, height: diameter)
+        node.size = size
         node.color = color
         node.colorBlendFactor = 1
         node.alpha = alpha
-        node.setScale(startScale)
+        node.blendMode = additive ? .add : .alpha
+        node.setScale(scale)
         node.position = point
-        fxLayer.addChild(node)
+        layer.addChild(node)
+        fxNodes.append(node)
         node.run(action)
+        return node
+    }
+
+    private func sparks(at point: CGPoint, color: SKColor, count: Int, distanceClass: Int,
+                        alpha: CGFloat, essential: Bool) {
+        let directions = act.sparkDirections
+        let step = max(1, directions / max(1, count))
+        let start = Int.random(in: 0..<directions)
+        let row = act.sparkMoves[min(max(0, distanceClass), act.sparkMoves.count - 1)]
+        for i in 0..<count {
+            if sparksThisFrame >= maxSparksPerFrame { return }
+            if !reserveFX(essential: essential) { return }
+            sparksThisFrame += 1
+            let index = (start + i * step) % directions
+            let node = SKSpriteNode(texture: tex.spark)
+            node.size = CGSize(width: 14, height: 4)
+            node.color = color
+            node.colorBlendFactor = 1
+            node.blendMode = .add
+            node.alpha = alpha
+            node.zRotation = act.sparkAngles[index]
+            node.position = point
+            fxHigh.addChild(node)
+            fxNodes.append(node)
+            node.run(row[index])
+        }
     }
 
     private func sourceColor(_ source: TapSource) -> SKColor {
@@ -317,47 +644,68 @@ final class GameScene: SKScene {
         }
     }
 
-    private func showTapRing(at point: CGPoint, source: TapSource) {
+    private func showTap(at point: CGPoint, source: TapSource, hit: Bool) {
         switch source {
         case .live:
-            addEffect(texture: ringTexture, at: point, diameter: 44,
-                      color: Palette.liveTapUI, alpha: 0.95, startScale: 0.45,
-                      action: tapRingAction)
+            // Crisp white ring with a short ripple.
+            addFX(tex.thinRing, to: fxHigh, at: point, size: CGSize(width: 46, height: 46),
+                  color: Palette.liveTapUI, alpha: 1.0, scale: 0.4, additive: false,
+                  action: act.liveTapRing, essential: true)
+            addFX(tex.thinRing, to: fxHigh, at: point, size: CGSize(width: 46, height: 46),
+                  color: Palette.liveTapUI, alpha: 0.4, scale: 0.6, additive: false,
+                  action: act.liveTapRipple, essential: false)
         case .echo(round: let r):
-            addEffect(texture: ringTexture, at: point, diameter: 36,
-                      color: Palette.echoUIColor(round: r), alpha: 0.6, startScale: 0.5,
-                      action: tapRingAction)
+            // A ghost touch: soft disc and ring in the echo's colour, under the orbs.
+            let c = Palette.echoUIColor(round: r)
+            addFX(tex.glow, to: fxLow, at: point, size: CGSize(width: 52, height: 52),
+                  color: c, alpha: hit ? 0.38 : 0.14, scale: 0.5, additive: true,
+                  action: act.ghostBloom, essential: false)
+            addFX(tex.ring, to: fxLow, at: point, size: CGSize(width: 40, height: 40),
+                  color: c, alpha: hit ? 0.6 : 0.24, scale: 0.55, additive: false,
+                  action: act.ghostRing, essential: false)
         }
     }
 
     private func showRefused(at point: CGPoint) {
-        let cross = SKNode()
-        cross.position = point
-        let angles: [CGFloat] = [CGFloat.pi / 4, -CGFloat.pi / 4]
-        for angle in angles {
-            let bar = SKSpriteNode(color: Palette.refusedUI, size: CGSize(width: 22, height: 4))
-            bar.zRotation = angle
-            cross.addChild(bar)
-        }
-        fxLayer.addChild(cross)
-        cross.run(refuseAction)
+        addFX(tex.cross, to: fxHigh, at: point, size: CGSize(width: 24, height: 24),
+              color: Palette.refusedUI, alpha: 1.0, scale: 1.0, additive: false,
+              action: act.refuse, essential: true)
     }
 
-    private func showPop(_ orb: Orb, newest: Int, points: Int, source: TapSource, byBlast: Bool) {
+    private func showPop(_ orb: Orb, newest: Int, points: Int, combo: Int, source: TapSource, byBlast: Bool) {
         // Drop the orb's node now so the pop reads instantly.
         if let node = orbNodes.removeValue(forKey: orb.id) {
             node.removeFromParent()
         }
         let point = CGPoint(x: CGFloat(orb.x), y: CGFloat(orb.y))
-        let color = orbColor(orb, newest: newest)
-        let isLive: Bool
-        switch source {
-        case .live: isLive = true
-        case .echo(round: _): isLive = false
+        let d = CGFloat(orb.radius * 2)
+        let isLive = source == .live
+        var color = orbColor(orb, newest: newest)
+        if byBlast {
+            color = Palette.mixUI(color, Palette.chainTintUI, 0.35)
         }
-        addEffect(texture: ringTexture, at: point, diameter: CGFloat(orb.radius * 2),
-                  color: color, alpha: isLive ? 1.0 : 0.75, startScale: 1.0,
-                  action: popRingAction)
+        let k: CGFloat = CGFloat(min(max(combo, 1), 10)) / 10
+
+        if isLive {
+            let flashColor = Palette.mixUI(color, SKColor.white, 0.5)
+            addFX(tex.glow, to: fxLow, at: point, size: CGSize(width: d * 1.6, height: d * 1.6),
+                  color: flashColor, alpha: 0.5 + 0.4 * k, scale: 0.6, additive: true,
+                  action: act.popFlash, essential: !byBlast)
+            addFX(tex.ring, to: fxLow, at: point, size: CGSize(width: d, height: d),
+                  color: color, alpha: 1.0, scale: 1.0, additive: false,
+                  action: combo >= 5 ? act.popRingBig : act.popRing, essential: !byBlast)
+            let count = byBlast ? 4 : (combo >= 5 ? 8 : 6)
+            sparks(at: point, color: color, count: count, distanceClass: combo >= 5 ? 2 : 1,
+                   alpha: 1.0, essential: !byBlast)
+        } else {
+            addFX(tex.glow, to: fxLow, at: point, size: CGSize(width: d * 1.4, height: d * 1.4),
+                  color: color, alpha: 0.24, scale: 0.6, additive: true,
+                  action: act.popFlash, essential: false)
+            addFX(tex.ring, to: fxLow, at: point, size: CGSize(width: d, height: d),
+                  color: color, alpha: 0.45, scale: 1.0, additive: false,
+                  action: act.popRingEcho, essential: false)
+            sparks(at: point, color: color, count: 3, distanceClass: 0, alpha: 0.6, essential: false)
+        }
 
         guard points > 0 else { return }
         labels.removeAll { $0.parent == nil }
@@ -366,72 +714,65 @@ final class GameScene: SKScene {
             if blastLabels >= maxBlastLabelsPerFrame { return }
             blastLabels += 1
         }
+        let text = "+\(points)"
+        let fontSize: CGFloat = isLive ? 20 + 1.3 * CGFloat(min(max(combo, 1), 10) - 1) : 15
         let label = SKLabelNode(fontNamed: "AvenirNext-Heavy")
-        label.text = "+\(points)"
-        label.fontSize = isLive ? 20 : 15
-        label.fontColor = isLive ? SKColor.white : color
+        label.text = text
+        label.fontSize = fontSize
+        if isLive {
+            label.fontColor = combo >= 5 ? Palette.goldUI : SKColor.white
+        } else {
+            label.fontColor = color
+        }
         label.alpha = isLive ? 1.0 : 0.8
         label.verticalAlignmentMode = .center
         label.horizontalAlignmentMode = .center
+
+        let shadow = SKLabelNode(fontNamed: "AvenirNext-Heavy")
+        shadow.text = text
+        shadow.fontSize = fontSize
+        shadow.fontColor = SKColor(white: 0, alpha: 0.55)
+        shadow.verticalAlignmentMode = .center
+        shadow.horizontalAlignmentMode = .center
+        shadow.position = CGPoint(x: 1.2, y: -1.8)
+        shadow.zPosition = -0.5
+        label.addChild(shadow)
+
         let lx = min(340, max(20, CGFloat(orb.x)))
         label.position = CGPoint(x: lx, y: CGFloat(orb.y + orb.radius * 0.6))
-        label.zPosition = 5
-        fxLayer.addChild(label)
+        label.zPosition = 20
+        label.setScale(isLive ? 0.35 : 0.5)
+        fxHigh.addChild(label)
         labels.append(label)
-        label.run(labelAction)
+        label.run(isLive ? act.labelLive : act.labelEcho)
     }
 
     private func showBlast(at point: CGPoint, radius: CGFloat, source: TapSource) {
-        let color = sourceColor(source)
-        addEffect(texture: discTexture, at: point, diameter: radius * 2,
-                  color: color, alpha: 0.22, startScale: 0.25, action: blastAction)
-        addEffect(texture: ringTexture, at: point, diameter: radius * 2,
-                  color: color, alpha: 0.85, startScale: 0.25, action: blastAction)
+        let isLive = source == .live
+        let color = Palette.mixUI(sourceColor(source), Palette.chainTintUI, 0.3)
+        addFX(tex.glow, to: fxLow, at: point, size: CGSize(width: radius * 2.6, height: radius * 2.6),
+              color: color, alpha: isLive ? 0.75 : 0.32, scale: 0.35, additive: true,
+              action: act.blastFlash, essential: isLive)
+        addFX(tex.ring, to: fxLow, at: point, size: CGSize(width: radius * 2, height: radius * 2),
+              color: color, alpha: isLive ? 0.95 : 0.5, scale: 0.2, additive: true,
+              action: act.blastRing, essential: isLive)
+        if isLive {
+            shake.add(min(6, 2.0 + radius / 40))
+        }
     }
 
     private func showLeak(_ orb: Orb) {
+        // Red edge flash, a ripple running along the floor, and a mark where it went.
         leakFlash.removeAllActions()
-        leakFlash.alpha = 0.9
-        leakFlash.run(leakFlashAction)
+        leakFlash.alpha = 0.85
+        leakFlash.run(act.edgeFlash)
         let x = min(352, max(8, CGFloat(orb.x)))
-        addEffect(texture: ringTexture, at: CGPoint(x: x, y: 4), diameter: CGFloat(orb.radius * 1.4),
-                  color: Palette.dangerUI, alpha: 0.9, startScale: 0.6, action: leakMarkAction)
-    }
-
-    // MARK: Shared resources
-
-    private static func growAndFade(scaleTo scale: CGFloat, duration: TimeInterval) -> SKAction {
-        let grow = SKAction.scale(to: scale, duration: duration)
-        grow.timingMode = .easeOut
-        let fade = SKAction.fadeOut(withDuration: duration)
-        return SKAction.sequence([SKAction.group([grow, fade]), SKAction.removeFromParent()])
-    }
-
-    /// White disc with a slightly darker rim; tinted per node with colorBlendFactor.
-    private static func makeDiscTexture() -> SKTexture {
-        let side: CGFloat = 128
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
-        let image = renderer.image { context in
-            let cg = context.cgContext
-            let rect = CGRect(x: 2, y: 2, width: side - 4, height: side - 4)
-            cg.setFillColor(UIColor(white: 0.72, alpha: 1).cgColor)
-            cg.fillEllipse(in: rect)
-            cg.setFillColor(UIColor.white.cgColor)
-            cg.fillEllipse(in: rect.insetBy(dx: 8, dy: 8))
-        }
-        return SKTexture(image: image)
-    }
-
-    /// Thin white ring; tinted per node.
-    private static func makeRingTexture() -> SKTexture {
-        let side: CGFloat = 128
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side))
-        let image = renderer.image { context in
-            let cg = context.cgContext
-            cg.setStrokeColor(UIColor.white.cgColor)
-            cg.setLineWidth(7)
-            cg.strokeEllipse(in: CGRect(x: 5, y: 5, width: side - 10, height: side - 10))
-        }
-        return SKTexture(image: image)
+        addFX(tex.glow, to: fxLow, at: CGPoint(x: x, y: 3), size: CGSize(width: 44, height: 14),
+              color: Palette.dangerUI, alpha: 1.0, scale: 1.0, additive: true,
+              action: act.leakRipple, essential: true)
+        addFX(tex.ring, to: fxLow, at: CGPoint(x: x, y: 4),
+              size: CGSize(width: CGFloat(orb.radius * 1.4), height: CGFloat(orb.radius * 1.4)),
+              color: Palette.dangerUI, alpha: 0.9, scale: 0.6, additive: false,
+              action: act.leakMark, essential: true)
     }
 }

@@ -5,6 +5,16 @@ import SpriteKit
 struct ContentView: View {
     @StateObject private var model = GameModel()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// "ENCORE ×N" slams in slightly oversized and settles; leaves by shrinking away.
+    private var bannerTransition: AnyTransition {
+        if reduceMotion {
+            return AnyTransition.opacity
+        }
+        return AnyTransition.asymmetric(insertion: AnyTransition.scale(scale: 1.35).combined(with: .opacity),
+                                        removal: AnyTransition.scale(scale: 0.9).combined(with: .opacity))
+    }
 
     var body: some View {
         ZStack {
@@ -31,7 +41,7 @@ struct ContentView: View {
             if let banner = model.banner {
                 BannerOverlay(text: banner)
                     .allowsHitTesting(false)
-                    .transition(.scale.combined(with: .opacity))
+                    .transition(bannerTransition)
             }
 
             switch model.screen {
@@ -41,7 +51,8 @@ struct ContentView: View {
             case .playing:
                 EmptyView()
             case .cardPick:
-                CardPickOverlay(cards: model.cardOffer) { card in
+                CardPickOverlay(cards: model.cardOffer,
+                                round: model.lastSummary?.round ?? 0) { card in
                     model.pick(card)
                 }
                 .transition(.opacity)
