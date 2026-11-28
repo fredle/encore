@@ -155,20 +155,10 @@ struct ContentView: View {
                     }
                     Spacer(minLength: 0)
                 }
+                // No floating Skip button: it sat where the lowest orbs fall and
+                // one stray tap ended the tutorial. Skipping is on the pause card,
+                // reached from the back button.
                 Spacer(minLength: 0)
-                if model.tutorialActive {
-                    HStack(spacing: 0) {
-                        Button {
-                            Haptics.shared.select()
-                            model.finishTutorial()
-                        } label: {
-                            Label("Skip", systemImage: "forward.end.fill")
-                        }
-                        .buttonStyle(EncoreGhostButtonStyle())
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.bottom, 46)
-                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 6)

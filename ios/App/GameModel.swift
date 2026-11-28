@@ -361,6 +361,11 @@ final class GameModel: ObservableObject {
     func coreLeftPlaying() {
         guard screen == .playing, !transitionPending else { return }
         let token = runToken
+        // A coach mark raised on the round's last tick (an echo pop) must not
+        // linger into the banner, the card pick or the next round.
+        if core.phase != .playing && coach != nil {
+            clearCoach()
+        }
         switch core.phase {
         case .playing:
             return
