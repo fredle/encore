@@ -1,0 +1,816 @@
+import Foundation
+
+// MARK: - Random
+
+/// Deterministic generator (SplitMix64). Same seed, same sequence, any device.
+struct SeededRNG {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state = state &+ 0x9E3779B97F4A7C15
+        var z: UInt64 = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+
+    /// Uniform in 0..<1
+    mutating func unit() -> Double {
+        let bits: UInt64 = next() >> 11
+        return Double(bits) * (1.0 / 9007199254740992.0)
+    }
+
+    /// Uniform integer in the closed range
+    mutating func int(in range: ClosedRange<Int>) -> Int {
+        let lower: Int = range.lowerBound
+        let width: UInt64 = UInt64(bitPattern: Int64(range.upperBound) &- Int64(lower))
+        let span: UInt64 = width &+ 1
+        let r: UInt64 = next()
+        if span == 0 {
+            return lower &+ Int(truncatingIfNeeded: r)
+        }
+        return lower &+ Int(truncatingIfNeeded: r % span)
+    }
+}
+
+/// Mixes two values into a well-spread 64-bit hash.
+fileprivate func encoreMix(_ a: UInt64, _ b: UInt64) -> UInt64 {
+    var rng = SeededRNG(seed: a ^ (b &* 0xD1B54A32D192ED03))
+    _ = rng.next()
+    return rng.next()
+}
+
+// MARK: - Cards
+
+enum CardKind: String, CaseIterable, Hashable {
+    case blast        // an orb popped by a tap bursts and pops orbs near it
+    case aftershock   // orbs popped by a burst also burst (one more chain step per level); only offered once blast is owned
+    case wideEchoes   // echo taps reach further
+    case splitter     // a popped falling orb splits into 2 small orbs (3 at level 2)
+    case longCombo    // combo window lasts longer
+    case golden       // about one orb in seven is golden and worth more
+    case echoGain     // echo pops score x(1 + level)
+    case liveGain     // your own pops score x(1 + 2 * level)
+    case extraTaps    // +2 taps per round per level
+}
+
+struct Card: Identifiable, Equatable {
+    let kind: CardKind
+    /// Level this card would bring you to (1 if not owned yet)
+    let level: Int
+    let title: String      // short, e.g. "Blast"
+    let detail: String     // one plain sentence saying what picking it does now
+    let symbol: String     // SF Symbol name that exists on iOS 17
+    var id: String { kind.rawValue }
+}
+
+/// Fixed slot for each kind, so card levels live in an array with a fixed order.
+fileprivate func encoreSlot(_ kind: CardKind) -> Int {
+    switch kind {
+    case .blast: return 0
+    case .aftershock: return 1
+    case .wideEchoes: return 2
+    case .splitter: return 3
+    case .longCombo: return 4
+    case .golden: return 5
+    case .echoGain: return 6
+    case .liveGain: return 7
+    case .extraTaps: return 8
+    }
+}
+
+fileprivate let encoreSlotCount: Int = 9
+
+/// Text and symbol for a card that would bring `kind` to `level`.
+fileprivate func encoreMakeCard(kind: CardKind, level: Int) -> Card {
+    let title: String
+    let detail: String
+    let symbol: String
+    switch kind {
+    case .blast:
+        title = "Blast"
+        symbol = "burst.fill"
+        detail = level <= 1 ? "Orbs you tap burst and pop anything close." : "Bursts reach further."
+    case .aftershock:
+        title = "Aftershock"
+        symbol = "sparkles"
+        detail = level <= 1 ? "Orbs popped by a burst burst too." : "Bursts chain one step further."
+    case .wideEchoes:
+        title = "Wide Echoes"
+        symbol = "circle.grid.cross.fill"
+        detail = level <= 1 ? "Your echoes' taps reach further." : "Echo taps reach further still."
+    case .splitter:
+        title = "Splitter"
+        symbol = "arrow.triangle.branch"
+        detail = level <= 1 ? "Popped orbs split into two small orbs." : "Popped orbs split into three small orbs."
+    case .longCombo:
+        title = "Long Combo"
+        symbol = "timer"
+        detail = level <= 1 ? "Combos stay alive longer between pops." : "Combos stay alive even longer."
+    case .golden:
+        title = "Golden"
+        symbol = "star.fill"
+        detail = level <= 1 ? "About one orb in seven turns gold and scores 5." : "Golden orbs score 8."
+    case .echoGain:
+        title = "Echo Gain"
+        symbol = "waveform"
+        detail = "Echo pops score \(1 + level)x points."
+    case .liveGain:
+        title = "Live Gain"
+        symbol = "hand.tap.fill"
+        detail = "Your own pops score \(1 + 2 * level)x points."
+    case .extraTaps:
+        title = "Extra Taps"
+        symbol = "plus.circle.fill"
+        detail = "Get 2 more taps every round."
+    }
+    return Card(kind: kind, level: level, title: title, detail: detail, symbol: symbol)
+}
+
+// MARK: - Orbs, events, phases
+
+struct Orb: Identifiable, Equatable {
+    let id: Int            // unique within a round
+    let layer: Int         // 1-based layer that introduced it; children keep the parent's layer
+    var x: Double
+    var y: Double
+    let radius: Double
+    let isGolden: Bool
+    let isChild: Bool      // made by the splitter card
+    let note: Int          // 0...14, scale degree for SoundEngine.pluck
+}
+
+enum TapSource: Equatable {
+    case live
+    case echo(round: Int)  // the round whose recording this tap comes from (1-based)
+}
+
+enum GameEvent {
+    case orbSpawned(Orb)
+    /// A tap landed at (x, y). `hit` is false when it touched nothing.
+    case tap(x: Double, y: Double, source: TapSource, hit: Bool)
+    /// A live tap was refused because the round's tap budget is spent.
+    case tapRefused(x: Double, y: Double)
+    /// `byBlast` is true when a burst popped it rather than a tap. `combo` is the combo count after this pop.
+    case orbPopped(orb: Orb, source: TapSource, points: Int, combo: Int, byBlast: Bool)
+    case blast(x: Double, y: Double, radius: Double, source: TapSource)
+    case orbLeaked(orb: Orb, penalty: Int)
+}
+
+enum RunPhase: Equatable {
+    case playing
+    /// The round finished at or above quota. `offersCard` says a card must be picked before the next round.
+    case roundCleared(offersCard: Bool)
+    case gameOver
+}
+
+struct RoundSummary: Equatable {
+    let round: Int
+    let score: Int         // points this round, never below 0
+    let quota: Int
+    let pops: Int
+    let livePops: Int
+    let echoPops: Int
+    let leaks: Int
+    let bestCombo: Int
+    let tapsUsed: Int
+    var cleared: Bool { score >= quota }
+    var shortfall: Int { max(0, quota - score) }
+}
+
+// MARK: - Private helper types
+
+/// One base orb of a layer. Depends only on (seed, layer, fieldHeight).
+fileprivate struct EncoreOrbDef {
+    let id: Int
+    let layer: Int
+    let spawnTick: Int
+    let x: Double
+    let radius: Double
+    let speed: Double
+    let goldenRoll: Bool
+    let note: Int
+}
+
+/// A recorded live tap.
+fileprivate struct EncoreTap {
+    let tick: Int
+    let x: Double
+    let y: Double
+}
+
+/// An echo tap due at some tick of the current round.
+fileprivate struct EncoreEchoTap {
+    let round: Int
+    let x: Double
+    let y: Double
+}
+
+fileprivate struct EncorePoint {
+    let x: Double
+    let y: Double
+}
+
+fileprivate struct EncoreTarget {
+    let id: Int
+    let dist: Double
+}
+
+fileprivate func encoreNote(x: Double, layer: Int) -> Int {
+    let raw: Int = Int(x / 72.0)
+    let column: Int = min(4, max(0, raw))
+    let band: Int = (max(1, layer) - 1) % 3
+    return column + 5 * band
+}
+
+fileprivate func encoreGoldenRoll(seed: UInt64, orbId: Int) -> Bool {
+    let h: UInt64 = encoreMix(seed ^ 0x60_1D_E5_00_00_00_00_01, UInt64(truncatingIfNeeded: orbId))
+    return h % 7 == 0
+}
+
+/// Builds layer `layer`'s orbs. Pure function of (seed, layer, fieldHeight).
+fileprivate func encoreMakeLayer(seed: UInt64, layer: Int, fieldHeight: Double) -> [EncoreOrbDef] {
+    let layerSeed: UInt64 = encoreMix(encoreMix(seed, UInt64(truncatingIfNeeded: layer)), fieldHeight.bitPattern)
+    var rng = SeededRNG(seed: layerSeed)
+    let count: Int = Tuning.orbCount(layer: layer)
+    let radius: Double = Tuning.orbRadius(layer: layer)
+    let fall: Int = Tuning.fallTicks(layer: layer)
+    let quantum: Int = max(1, Tuning.spawnQuantum)
+    let maxTick: Int = max(0, Tuning.roundTicks - fall - 12)
+    let slotCount: Int = maxTick / quantum + 1
+    let speed: Double = (fieldHeight + radius) / Double(max(1, fall))
+    let margin: Double = 12
+    let xLow: Double = radius + margin
+    let xHigh: Double = max(xLow, Tuning.fieldWidth - radius - margin)
+    let minGap: Double = 2.5 * radius
+
+    var defs: [EncoreOrbDef] = []
+    defs.reserveCapacity(count)
+    for i in 0..<count {
+        // Stratified spawn ticks: each orb gets its own slice of the window,
+        // so a layer is spread out and ticks come out in ascending order.
+        let sLow: Int = min(slotCount - 1, (slotCount * i) / count)
+        var sHigh: Int = (slotCount * (i + 1)) / count - 1
+        if sHigh < sLow { sHigh = sLow }
+        if sHigh > slotCount - 1 { sHigh = slotCount - 1 }
+        let spawnTick: Int = rng.int(in: sLow...sHigh) * quantum
+
+        var x: Double = xLow + rng.unit() * (xHigh - xLow)
+        var rerolls: Int = 0
+        while rerolls < 12 && encoreCrowded(x: x, spawnTick: spawnTick, minGap: minGap, defs: defs) {
+            x = xLow + rng.unit() * (xHigh - xLow)
+            rerolls += 1
+        }
+
+        let id: Int = layer * 100 + i
+        let def = EncoreOrbDef(
+            id: id,
+            layer: layer,
+            spawnTick: spawnTick,
+            x: x,
+            radius: radius,
+            speed: speed,
+            goldenRoll: encoreGoldenRoll(seed: seed, orbId: id),
+            note: encoreNote(x: x, layer: layer)
+        )
+        defs.append(def)
+    }
+    return defs
+}
+
+fileprivate func encoreCrowded(x: Double, spawnTick: Int, minGap: Double, defs: [EncoreOrbDef]) -> Bool {
+    for d in defs {
+        if abs(d.spawnTick - spawnTick) <= 24 && abs(d.x - x) < minGap {
+            return true
+        }
+    }
+    return false
+}
+
+// MARK: - Core
+
+struct GameCore {
+    let seed: UInt64
+    let fieldHeight: Double
+
+    private(set) var round: Int            // 1-based; starts at 1
+    private(set) var tick: Int             // 0..<Tuning.roundTicks while playing
+    private(set) var phase: RunPhase       // starts .playing
+    private(set) var orbs: [Orb]           // orbs currently falling
+    private(set) var roundScore: Int       // this round so far, never below 0
+    private(set) var totalScore: Int       // sum of finished rounds' scores (the current round is added when it ends)
+    private(set) var combo: Int            // current combo count, 0 when broken
+    private(set) var tapsLeft: Int         // live taps left this round
+    private(set) var history: [RoundSummary]   // finished rounds, oldest first
+
+    // Private state
+    private var speeds: [Double]                 // parallel to `orbs`
+    private var levels: [Int]                    // indexed by encoreSlot
+    private var recordings: [[EncoreTap]]        // index = round - 1
+    private var layerDefs: [[EncoreOrbDef]]      // index = layer - 1
+    private var spawnList: [EncoreOrbDef]
+    private var spawnCursor: Int
+    private var echoSchedule: [[EncoreEchoTap]]  // index = tick
+    private var nextChildId: Int
+    private var lastPopTick: Int
+    private var statPops: Int
+    private var statLivePops: Int
+    private var statEchoPops: Int
+    private var statLeaks: Int
+    private var statBestCombo: Int
+    private var statTapsUsed: Int
+
+    init(seed: UInt64, fieldHeight: Double) {
+        self.seed = seed
+        self.fieldHeight = fieldHeight
+        self.round = 1
+        self.tick = 0
+        self.phase = .playing
+        self.orbs = []
+        self.roundScore = 0
+        self.totalScore = 0
+        self.combo = 0
+        self.tapsLeft = 0
+        self.history = []
+        self.speeds = []
+        self.levels = Array(repeating: 0, count: encoreSlotCount)
+        self.recordings = []
+        self.layerDefs = []
+        self.spawnList = []
+        self.spawnCursor = 0
+        self.echoSchedule = []
+        self.nextChildId = 100_000
+        self.lastPopTick = -1_000_000
+        self.statPops = 0
+        self.statLivePops = 0
+        self.statEchoPops = 0
+        self.statLeaks = 0
+        self.statBestCombo = 0
+        self.statTapsUsed = 0
+        setUpRound()
+    }
+
+    var quota: Int {
+        return Tuning.quota(round: round)
+    }
+
+    var tapBudget: Int {
+        return Tuning.tapBudget(round: round, extraTapsLevel: level(of: .extraTaps))
+    }
+
+    var echoCount: Int {
+        return round - 1
+    }
+
+    func level(of kind: CardKind) -> Int {
+        return levels[encoreSlot(kind)]
+    }
+
+    // MARK: Public actions
+
+    /// Apply a live tap right now, at the current tick. Returns what happened.
+    /// Does nothing (returns []) unless phase == .playing. When tapsLeft == 0 returns [.tapRefused].
+    mutating func liveTap(x: Double, y: Double) -> [GameEvent] {
+        guard phase == .playing else { return [] }
+        if tapsLeft <= 0 {
+            return [GameEvent.tapRefused(x: x, y: y)]
+        }
+        tapsLeft -= 1
+        statTapsUsed += 1
+        let index: Int = round - 1
+        if index >= 0 && index < recordings.count {
+            recordings[index].append(EncoreTap(tick: tick, x: x, y: y))
+        }
+        var events: [GameEvent] = []
+        resolveTap(x: x, y: y, source: TapSource.live, reach: Tuning.liveReach, events: &events)
+        return events
+    }
+
+    /// Advance one tick.
+    mutating func step() -> [GameEvent] {
+        guard phase == .playing else { return [] }
+        var events: [GameEvent] = []
+
+        // 1. Spawn orbs due at this tick.
+        while spawnCursor < spawnList.count && spawnList[spawnCursor].spawnTick <= tick {
+            let def: EncoreOrbDef = spawnList[spawnCursor]
+            spawnCursor += 1
+            let golden: Bool = def.goldenRoll && level(of: .golden) > 0
+            let orb = Orb(
+                id: def.id,
+                layer: def.layer,
+                x: def.x,
+                y: fieldHeight + def.radius,
+                radius: def.radius,
+                isGolden: golden,
+                isChild: false,
+                note: def.note
+            )
+            orbs.append(orb)
+            speeds.append(def.speed)
+            events.append(GameEvent.orbSpawned(orb))
+        }
+
+        // 2. Replay echo taps recorded at this tick (rounds ascending, taps in recorded order).
+        if tick >= 0 && tick < echoSchedule.count {
+            let due: [EncoreEchoTap] = echoSchedule[tick]
+            if !due.isEmpty {
+                let reach: Double = Tuning.echoReach + Tuning.wideEchoesPerLevel * Double(level(of: .wideEchoes))
+                for e in due {
+                    resolveTap(x: e.x, y: e.y, source: TapSource.echo(round: e.round), reach: reach, events: &events)
+                }
+            }
+        }
+
+        // 3. Move every orb.
+        var m: Int = 0
+        while m < orbs.count {
+            orbs[m].y -= speeds[m]
+            m += 1
+        }
+
+        // 4. Leak any orb with y <= 0.
+        var i: Int = 0
+        while i < orbs.count {
+            if orbs[i].y <= 0 {
+                let leaked: Orb = orbs[i]
+                orbs.remove(at: i)
+                speeds.remove(at: i)
+                roundScore = max(0, roundScore - Tuning.leakPenalty)
+                combo = 0
+                statLeaks += 1
+                events.append(GameEvent.orbLeaked(orb: leaked, penalty: Tuning.leakPenalty))
+            } else {
+                i += 1
+            }
+        }
+
+        // 5. Advance the tick; finish the round after its last tick.
+        tick += 1
+        if tick >= Tuning.roundTicks {
+            finishRound()
+        }
+        return events
+    }
+
+    /// Three distinct cards for the pick after the current (just cleared) round.
+    /// Deterministic for (seed, round, owned cards). Empty when no pick is due.
+    func cardOffer() -> [Card] {
+        guard phase == .roundCleared(offersCard: true) else { return [] }
+        var pool: [CardKind] = eligibleKinds()
+        var rng = SeededRNG(seed: encoreMix(seed ^ 0xCA2D_0FFE_2000_0001, UInt64(truncatingIfNeeded: round)))
+        var cards: [Card] = []
+        while cards.count < 3 && !pool.isEmpty {
+            let pick: Int = rng.int(in: 0...(pool.count - 1))
+            let kind: CardKind = pool[pick]
+            pool.remove(at: pick)
+            cards.append(encoreMakeCard(kind: kind, level: level(of: kind) + 1))
+        }
+        return cards
+    }
+
+    /// From .roundCleared: start the next round, applying `picked`.
+    /// Ignored in any other phase.
+    mutating func beginNextRound(picked: CardKind?) {
+        guard case .roundCleared(let offersCard) = phase else { return }
+        if offersCard, let kind = picked {
+            var allowed: Bool = false
+            for card in cardOffer() where card.kind == kind {
+                allowed = true
+            }
+            if allowed {
+                let slot: Int = encoreSlot(kind)
+                levels[slot] = min(Tuning.maxLevel(kind), levels[slot] + 1)
+            }
+        }
+        round += 1
+        phase = .playing
+        setUpRound()
+    }
+
+    // MARK: Private
+
+    private func eligibleKinds() -> [CardKind] {
+        var result: [CardKind] = []
+        for kind in CardKind.allCases {
+            if level(of: kind) >= Tuning.maxLevel(kind) { continue }
+            if kind == .aftershock && level(of: .blast) == 0 { continue }
+            result.append(kind)
+        }
+        return result
+    }
+
+    private mutating func setUpRound() {
+        tick = 0
+        orbs = []
+        speeds = []
+        roundScore = 0
+        combo = 0
+        tapsLeft = tapBudget
+        nextChildId = 100_000
+        lastPopTick = -1_000_000
+        statPops = 0
+        statLivePops = 0
+        statEchoPops = 0
+        statLeaks = 0
+        statBestCombo = 0
+        statTapsUsed = 0
+
+        while recordings.count < round {
+            recordings.append([])
+        }
+        while layerDefs.count < round {
+            let layer: Int = layerDefs.count + 1
+            layerDefs.append(encoreMakeLayer(seed: seed, layer: layer, fieldHeight: fieldHeight))
+        }
+
+        // Spawn list for layers 1...round, sorted by (spawnTick, layer, id).
+        var list: [EncoreOrbDef] = []
+        var l: Int = 0
+        while l < round && l < layerDefs.count {
+            list.append(contentsOf: layerDefs[l])
+            l += 1
+        }
+        list.sort { (a: EncoreOrbDef, b: EncoreOrbDef) -> Bool in
+            if a.spawnTick != b.spawnTick { return a.spawnTick < b.spawnTick }
+            if a.layer != b.layer { return a.layer < b.layer }
+            return a.id < b.id
+        }
+        spawnList = list
+        spawnCursor = 0
+
+        // Echo taps indexed by tick: earlier rounds ascending, taps in recorded order.
+        var schedule: [[EncoreEchoTap]] = Array(repeating: [EncoreEchoTap](), count: Tuning.roundTicks)
+        var r: Int = 0
+        while r < round - 1 && r < recordings.count {
+            for t in recordings[r] {
+                if t.tick >= 0 && t.tick < Tuning.roundTicks {
+                    schedule[t.tick].append(EncoreEchoTap(round: r + 1, x: t.x, y: t.y))
+                }
+            }
+            r += 1
+        }
+        echoSchedule = schedule
+    }
+
+    private mutating func finishRound() {
+        let summary = RoundSummary(
+            round: round,
+            score: roundScore,
+            quota: quota,
+            pops: statPops,
+            livePops: statLivePops,
+            echoPops: statEchoPops,
+            leaks: statLeaks,
+            bestCombo: statBestCombo,
+            tapsUsed: statTapsUsed
+        )
+        history.append(summary)
+        totalScore += roundScore
+        orbs = []
+        speeds = []
+        if summary.cleared {
+            let offers: Bool = (round % Tuning.cardEveryRounds == 0) && !eligibleKinds().isEmpty
+            phase = .roundCleared(offersCard: offers)
+        } else {
+            phase = .gameOver
+        }
+    }
+
+    /// Resolves one tap (live or echo): nearest orb within reach pops, then any blast chain.
+    private mutating func resolveTap(x: Double, y: Double, source: TapSource, reach: Double, events: inout [GameEvent]) {
+        var best: Int = -1
+        var bestDist: Double = Double.greatestFiniteMagnitude
+        var k: Int = 0
+        while k < orbs.count {
+            let o: Orb = orbs[k]
+            let dx: Double = o.x - x
+            let dy: Double = o.y - y
+            let d: Double = (dx * dx + dy * dy).squareRoot()
+            if d <= o.radius + reach && d < bestDist {
+                best = k
+                bestDist = d
+            }
+            k += 1
+        }
+        events.append(GameEvent.tap(x: x, y: y, source: source, hit: best >= 0))
+        guard best >= 0 else { return }
+
+        // Children spawned anywhere in this chain are immune to its blasts.
+        var immune: [Int] = []
+        let first: Orb = popOrb(at: best, source: source, byBlast: false, events: &events, immune: &immune)
+
+        let blastLevel: Int = level(of: .blast)
+        guard blastLevel > 0 else { return }
+        let radius: Double = Tuning.blastBaseRadius + Tuning.blastPerLevel * Double(blastLevel - 1)
+        let generations: Int = 1 + level(of: .aftershock)
+
+        var frontier: [EncorePoint] = [EncorePoint(x: first.x, y: first.y)]
+        var gen: Int = 0
+        while gen < generations && !frontier.isEmpty {
+            var nextFrontier: [EncorePoint] = []
+            for centre in frontier {
+                events.append(GameEvent.blast(x: centre.x, y: centre.y, radius: radius, source: source))
+                var targets: [EncoreTarget] = []
+                for o in orbs {
+                    if immune.contains(o.id) { continue }
+                    let dx: Double = o.x - centre.x
+                    let dy: Double = o.y - centre.y
+                    let d: Double = (dx * dx + dy * dy).squareRoot()
+                    if d <= radius + o.radius {
+                        targets.append(EncoreTarget(id: o.id, dist: d))
+                    }
+                }
+                targets.sort { (a: EncoreTarget, b: EncoreTarget) -> Bool in
+                    if a.dist != b.dist { return a.dist < b.dist }
+                    return a.id < b.id
+                }
+                for t in targets {
+                    if let idx = orbs.firstIndex(where: { (o: Orb) -> Bool in o.id == t.id }) {
+                        let popped: Orb = popOrb(at: idx, source: source, byBlast: true, events: &events, immune: &immune)
+                        nextFrontier.append(EncorePoint(x: popped.x, y: popped.y))
+                    }
+                }
+            }
+            frontier = nextFrontier
+            gen += 1
+        }
+    }
+
+    /// Pops the orb at `index`: scores it, emits the event, then splits it when the splitter is owned.
+    private mutating func popOrb(at index: Int, source: TapSource, byBlast: Bool, events: inout [GameEvent], immune: inout [Int]) -> Orb {
+        let orb: Orb = orbs[index]
+        let parentSpeed: Double = speeds[index]
+        orbs.remove(at: index)
+        speeds.remove(at: index)
+
+        let window: Int = Tuning.comboWindowTicks + Tuning.longComboPerLevel * level(of: .longCombo)
+        if tick - lastPopTick <= window {
+            combo += 1
+        } else {
+            combo = 1
+        }
+        lastPopTick = tick
+        if combo > statBestCombo { statBestCombo = combo }
+
+        var value: Int = 1
+        if orb.isGolden {
+            value = level(of: .golden) >= 2 ? 8 : Tuning.goldenValue
+        }
+        let gain: Int
+        switch source {
+        case .live:
+            gain = 1 + 2 * level(of: .liveGain)
+            statLivePops += 1
+        case .echo:
+            gain = 1 + level(of: .echoGain)
+            statEchoPops += 1
+        }
+        statPops += 1
+        let points: Int = value * min(combo, Tuning.comboCap) * gain
+        roundScore += points
+        events.append(GameEvent.orbPopped(orb: orb, source: source, points: points, combo: combo, byBlast: byBlast))
+
+        let splitLevel: Int = level(of: .splitter)
+        if splitLevel > 0 && !orb.isChild {
+            let n: Int = splitLevel >= 2 ? 3 : 2
+            let childRadius: Double = orb.radius * 0.6
+            let childSpeed: Double = parentSpeed * 1.15
+            let spread: Double = orb.radius * 0.9
+            var c: Int = 0
+            while c < n {
+                let fraction: Double = n > 1 ? Double(c) / Double(n - 1) : 0.5
+                var cx: Double = orb.x - spread + 2.0 * spread * fraction
+                cx = min(Tuning.fieldWidth - childRadius, max(childRadius, cx))
+                let child = Orb(
+                    id: nextChildId,
+                    layer: orb.layer,
+                    x: cx,
+                    y: orb.y,
+                    radius: childRadius,
+                    isGolden: false,
+                    isChild: true,
+                    note: encoreNote(x: cx, layer: orb.layer)
+                )
+                nextChildId += 1
+                orbs.append(child)
+                speeds.append(childSpeed)
+                immune.append(child.id)
+                events.append(GameEvent.orbSpawned(child))
+                c += 1
+            }
+        }
+        return orb
+    }
+}
+
+// MARK: - Debug self-check (never called; documents expected behaviour)
+
+#if DEBUG
+/// Runs a seeded core for 3 rounds with scripted taps (each orb of the newest
+/// layer is tapped once when it reaches mid-screen) and returns failed
+/// assertion messages; empty when everything holds.
+func encoreCoreSelfCheck() -> [String] {
+    var failures: [String] = []
+
+    if Tuning.quota(round: 1) != 3 { failures.append("quota(1) should be 3, got \(Tuning.quota(round: 1))") }
+    if Tuning.quota(round: 2) != 5 { failures.append("quota(2) should be 5, got \(Tuning.quota(round: 2))") }
+    if Tuning.quota(round: 3) != 7 { failures.append("quota(3) should be 7, got \(Tuning.quota(round: 3))") }
+    if Tuning.quota(round: 4) != 11 { failures.append("quota(4) should be 11, got \(Tuning.quota(round: 4))") }
+    if Tuning.orbCount(layer: 1) != 6 { failures.append("round 1 should have 6 orbs") }
+
+    struct RunResult {
+        var trace: [String] = []
+        var history: [RoundSummary] = []
+        var totalScore: Int = 0
+        var echoLayer1PopsInRound2: Int = 0
+        var tapCountFailures: [String] = []
+    }
+
+    func runOnce() -> RunResult {
+        var result = RunResult()
+        var core = GameCore(seed: 0xE4C0_2E00_1234_5678, fieldHeight: 720)
+        if core.quota != 3 { result.tapCountFailures.append("core.quota in round 1 should be 3, got \(core.quota)") }
+        if core.tapsLeft != core.tapBudget { result.tapCountFailures.append("tapsLeft should start at tapBudget") }
+        var tapped: [Int] = []
+        var guardTicks: Int = 0
+        while core.round <= 3 && guardTicks < 10_000 {
+            guardTicks += 1
+            switch core.phase {
+            case .gameOver:
+                guardTicks = 10_000
+            case .roundCleared(let offersCard):
+                if core.round >= 3 {
+                    guardTicks = 10_000
+                } else {
+                    let offer: [Card] = core.cardOffer()
+                    if offersCard && offer.isEmpty { result.tapCountFailures.append("card due but offer empty") }
+                    if !offersCard && !offer.isEmpty { result.tapCountFailures.append("offer should be empty when no card is due") }
+                    let pick: CardKind? = offersCard ? offer.first?.kind : nil
+                    result.trace.append("pick \(String(describing: pick))")
+                    core.beginNextRound(picked: pick)
+                    tapped = []
+                    if core.tapsLeft != core.tapBudget { result.tapCountFailures.append("tapsLeft should reset to tapBudget") }
+                    if core.quota != Tuning.quota(round: core.round) { result.tapCountFailures.append("quota mismatch in round \(core.round)") }
+                }
+            case .playing:
+                let newest: Int = core.round
+                let snapshot: [Orb] = core.orbs
+                for orb in snapshot where orb.layer == newest && !orb.isChild && !tapped.contains(orb.id) {
+                    if orb.y <= core.fieldHeight / 2 {
+                        tapped.append(orb.id)
+                        if let current = core.orbs.first(where: { (o: Orb) -> Bool in o.id == orb.id }) {
+                            let before: Int = core.tapsLeft
+                            let events: [GameEvent] = core.liveTap(x: current.x, y: current.y)
+                            if before > 0 && core.tapsLeft != before - 1 {
+                                result.tapCountFailures.append("tapsLeft should drop by 1 (was \(before), now \(core.tapsLeft))")
+                            }
+                            for e in events { result.trace.append("r\(core.round)t\(core.tick) \(String(describing: e))") }
+                        }
+                    }
+                }
+                let roundBefore: Int = core.round
+                let events: [GameEvent] = core.step()
+                for e in events {
+                    result.trace.append("r\(roundBefore) \(String(describing: e))")
+                    if roundBefore == 2,
+                       case .orbPopped(orb: let orb, source: let source, points: _, combo: _, byBlast: _) = e,
+                       source == TapSource.echo(round: 1),
+                       orb.layer == 1 {
+                        result.echoLayer1PopsInRound2 += 1
+                    }
+                }
+            }
+        }
+        result.history = core.history
+        result.totalScore = core.totalScore
+        return result
+    }
+
+    let a: RunResult = runOnce()
+    let b: RunResult = runOnce()
+
+    failures.append(contentsOf: a.tapCountFailures)
+    if a.trace != b.trace { failures.append("two identical runs produced different event traces") }
+    if a.history != b.history { failures.append("two identical runs produced different histories") }
+    if a.totalScore != b.totalScore { failures.append("two identical runs produced different total scores") }
+    if a.history.count < 3 { failures.append("expected 3 finished rounds, got \(a.history.count)") }
+    if let first = a.history.first {
+        if first.quota != 3 { failures.append("round 1 summary quota should be 3") }
+        if !first.cleared { failures.append("round 1 should be cleared by tapping every orb") }
+        if first.livePops != 6 { failures.append("round 1 should have 6 live pops, got \(first.livePops)") }
+    }
+    if a.history.count >= 2 {
+        if a.history[1].quota != 5 { failures.append("round 2 summary quota should be 5") }
+        if a.history[1].echoPops < 1 { failures.append("round 2 should have echo pops") }
+    }
+    if a.echoLayer1PopsInRound2 < 1 {
+        failures.append("echo of round 1 should pop layer 1 orbs in round 2")
+    }
+    return failures
+}
+#endif

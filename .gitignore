@@ -19,3 +19,6 @@ node_modules/
 *.db-shm
 *.db-wal
 server/deploy/secrets/
+
+# Icon concept renders (the scripts are kept)
+tools-icon/*.png
