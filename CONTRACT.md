@@ -67,7 +67,7 @@ enum Tuning {
     static let comboCap = 10
     static let goldenValue = 5                       // level 2 of the card makes this 8
     static let leakPenalty = 2
-    static func quota(round: Int) -> Int             // ceil(3 * 1.5^(round-1))
+    static func quota(round: Int) -> Int             // ceil(3.5 * 1.7^(round-1))
 
     // Cards
     static let blastBaseRadius: Double = 34
@@ -221,11 +221,13 @@ struct GameCore {
    otherwise). Children are never golden.
 3. **Note.** `note = column + 5 * ((layer - 1) % 3)` where
    `column = min(4, Int(x / 72))`, giving 0...14.
-4. **Order within `step()`**: spawn orbs due at this tick, then replay echo
-   taps recorded at this tick (rounds in ascending order, taps in recorded
-   order), then move every orb, then leak any orb with `y <= 0`, then advance
-   `tick`; if `tick == roundTicks` finish the round (orbs still falling are
-   dropped with no penalty).
+4. **Order within `step()`**: replay echo taps recorded at this tick (rounds in
+   ascending order, taps in recorded order), then spawn orbs due at this tick,
+   then move every orb, then leak any orb with `y <= 0`, then advance `tick`;
+   if `tick == roundTicks` finish the round (orbs still falling are dropped
+   with no penalty). Echoes go first because a live tap recorded at tick t was
+   made before `step(t)` ran, so this is the only order in which the echo sees
+   exactly the orbs the live tap saw.
 5. **A tap** at (x, y) hits the nearest orb whose centre is within
    `orb.radius + reach`; one tap pops at most one orb directly. Live taps are
    recorded as `(tick, x, y)` for this round whether they hit or not, and cost

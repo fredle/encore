@@ -395,7 +395,24 @@ struct GameCore {
         guard phase == .playing else { return [] }
         var events: [GameEvent] = []
 
-        // 1. Spawn orbs due at this tick.
+        // 1. Replay echo taps recorded at this tick (rounds ascending, taps in recorded order).
+        // Echoes run BEFORE this tick's spawns on purpose: a live tap recorded with tick t
+        // was made after step(t-1) finished, so it saw every orb spawned up to t-1, moved
+        // (t - spawnTick) times, and none of the orbs due at tick t. Replaying here gives
+        // the echo exactly that same field, so an echo pops what the live tap popped.
+        // (Spawning first would let an echo see, and possibly hit, an orb that the live
+        // tap could not.)
+        if tick >= 0 && tick < echoSchedule.count {
+            let due: [EncoreEchoTap] = echoSchedule[tick]
+            if !due.isEmpty {
+                let reach: Double = Tuning.echoReach + Tuning.wideEchoesPerLevel * Double(level(of: .wideEchoes))
+                for e in due {
+                    resolveTap(x: e.x, y: e.y, source: TapSource.echo(round: e.round), reach: reach, events: &events)
+                }
+            }
+        }
+
+        // 2. Spawn orbs due at this tick.
         while spawnCursor < spawnList.count && spawnList[spawnCursor].spawnTick <= tick {
             let def: EncoreOrbDef = spawnList[spawnCursor]
             spawnCursor += 1
@@ -413,17 +430,6 @@ struct GameCore {
             orbs.append(orb)
             speeds.append(def.speed)
             events.append(GameEvent.orbSpawned(orb))
-        }
-
-        // 2. Replay echo taps recorded at this tick (rounds ascending, taps in recorded order).
-        if tick >= 0 && tick < echoSchedule.count {
-            let due: [EncoreEchoTap] = echoSchedule[tick]
-            if !due.isEmpty {
-                let reach: Double = Tuning.echoReach + Tuning.wideEchoesPerLevel * Double(level(of: .wideEchoes))
-                for e in due {
-                    resolveTap(x: e.x, y: e.y, source: TapSource.echo(round: e.round), reach: reach, events: &events)
-                }
-            }
         }
 
         // 3. Move every orb.
@@ -717,10 +723,10 @@ struct GameCore {
 func encoreCoreSelfCheck() -> [String] {
     var failures: [String] = []
 
-    if Tuning.quota(round: 1) != 3 { failures.append("quota(1) should be 3, got \(Tuning.quota(round: 1))") }
-    if Tuning.quota(round: 2) != 5 { failures.append("quota(2) should be 5, got \(Tuning.quota(round: 2))") }
-    if Tuning.quota(round: 3) != 7 { failures.append("quota(3) should be 7, got \(Tuning.quota(round: 3))") }
-    if Tuning.quota(round: 4) != 11 { failures.append("quota(4) should be 11, got \(Tuning.quota(round: 4))") }
+    if Tuning.quota(round: 1) != 4 { failures.append("quota(1) should be 4, got \(Tuning.quota(round: 1))") }
+    if Tuning.quota(round: 2) != 6 { failures.append("quota(2) should be 6, got \(Tuning.quota(round: 2))") }
+    if Tuning.quota(round: 3) != 11 { failures.append("quota(3) should be 11, got \(Tuning.quota(round: 3))") }
+    if Tuning.quota(round: 4) != 18 { failures.append("quota(4) should be 18, got \(Tuning.quota(round: 4))") }
     if Tuning.orbCount(layer: 1) != 6 { failures.append("round 1 should have 6 orbs") }
 
     struct RunResult {
@@ -734,7 +740,7 @@ func encoreCoreSelfCheck() -> [String] {
     func runOnce() -> RunResult {
         var result = RunResult()
         var core = GameCore(seed: 0xE4C0_2E00_1234_5678, fieldHeight: 720)
-        if core.quota != 3 { result.tapCountFailures.append("core.quota in round 1 should be 3, got \(core.quota)") }
+        if core.quota != 4 { result.tapCountFailures.append("core.quota in round 1 should be 4, got \(core.quota)") }
         if core.tapsLeft != core.tapBudget { result.tapCountFailures.append("tapsLeft should start at tapBudget") }
         var tapped: [Int] = []
         var guardTicks: Int = 0
@@ -800,12 +806,12 @@ func encoreCoreSelfCheck() -> [String] {
     if a.totalScore != b.totalScore { failures.append("two identical runs produced different total scores") }
     if a.history.count < 3 { failures.append("expected 3 finished rounds, got \(a.history.count)") }
     if let first = a.history.first {
-        if first.quota != 3 { failures.append("round 1 summary quota should be 3") }
+        if first.quota != 4 { failures.append("round 1 summary quota should be 4") }
         if !first.cleared { failures.append("round 1 should be cleared by tapping every orb") }
         if first.livePops != 6 { failures.append("round 1 should have 6 live pops, got \(first.livePops)") }
     }
     if a.history.count >= 2 {
-        if a.history[1].quota != 5 { failures.append("round 2 summary quota should be 5") }
+        if a.history[1].quota != 6 { failures.append("round 2 summary quota should be 6") }
         if a.history[1].echoPops < 1 { failures.append("round 2 should have echo pops") }
     }
     if a.echoLayer1PopsInRound2 < 1 {

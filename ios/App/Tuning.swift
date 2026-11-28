@@ -47,10 +47,12 @@ enum Tuning {
     static let goldenValue = 5                       // level 2 of the card makes this 8
     static let leakPenalty = 2
 
-    /// ceil(3 * 1.5^(round-1))
+    /// ceil(3.5 * 1.7^(round-1)): 4, 6, 11, 18, 30, 50, 85, 144, 245, 416, ...
+    /// Steeper than the first guess (3 * 1.5^n), which left the first ten rounds
+    /// with nothing at stake once combos started multiplying scores.
     static func quota(round: Int) -> Int {
         let r = max(1, round)
-        let raw: Double = 3.0 * pow(1.5, Double(r - 1))
+        let raw: Double = 3.5 * pow(1.7, Double(r - 1))
         let capped: Double = min(raw, 1.0e15)
         return Int(capped.rounded(.up))
     }

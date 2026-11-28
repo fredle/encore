@@ -13,6 +13,7 @@ final class GameScene: SKScene {
     private let maxLivePlucksPerBatch: Int = 8
     private let maxLabels: Int = 12
     private let maxBlastLabelsPerFrame: Int = 3
+    private let maxBurstSoundsPerBatch: Int = 2
     private let comboShowFrames: Int = 50
 
     private var lastTime: TimeInterval = 0
@@ -20,6 +21,7 @@ final class GameScene: SKScene {
     private var echoPlucks: Int = 0
     private var livePlucks: Int = 0
     private var blastLabels: Int = 0
+    private var burstSounds: Int = 0
     private var comboFrames: Int = 0
 
     private let orbLayer: SKNode
@@ -148,6 +150,7 @@ final class GameScene: SKScene {
                 steps += 1
                 echoPlucks = 0
                 livePlucks = 0
+                burstSounds = 0
                 let events = model.core.step()
                 handle(events, newest: model.core.round)
                 if model.core.phase != .playing { break }
@@ -169,6 +172,7 @@ final class GameScene: SKScene {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let model = model, model.canStep else { return }
         livePlucks = 0
+        burstSounds = 0
         for touch in touches {
             let p = touch.location(in: self)
             let events = model.core.liveTap(x: Double(p.x), y: Double(p.y))
@@ -270,8 +274,15 @@ final class GameScene: SKScene {
 
             case .blast(x: let x, y: let y, radius: let radius, source: let source):
                 showBlast(at: CGPoint(x: CGFloat(x), y: CGFloat(y)), radius: CGFloat(radius), source: source)
-                SoundEngine.shared.burst(size: Float(min(1.0, radius / 120.0)))
-                Haptics.shared.burst()
+                // A chain (or many echo blasts) can emit dozens of blasts in one tick:
+                // cap the sound per batch, and buzz only for the player's own blasts.
+                if burstSounds < maxBurstSoundsPerBatch {
+                    burstSounds += 1
+                    SoundEngine.shared.burst(size: Float(min(1.0, radius / 120.0)))
+                }
+                if source == .live {
+                    Haptics.shared.burst()
+                }
 
             case .orbLeaked(orb: let orb, penalty: _):
                 showLeak(orb)
