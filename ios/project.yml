@@ -25,7 +25,9 @@ targets:
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Encore
+        # Apple refused "Encore" (ITMS-90129: name already taken on the App Store).
+        CFBundleDisplayName: Encore Echo
+        CFBundleName: Encore Echo Tap
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
