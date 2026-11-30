@@ -38,7 +38,7 @@ targets:
         # Standard HTTPS only: skips the per-build "Missing Compliance" question.
         ITSAppUsesNonExemptEncryption: false
         # Where FeedbackButton sends notes (Feedback.swift); empty hides it.
-        FeedbackURL: "https://feedback.leatham.net/v1/feedback"
+        FeedbackURL: "https://feedback.highbough.org/v1/feedback"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: net.leatham.encore
